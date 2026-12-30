@@ -3278,10 +3278,10 @@ impl App {
             self.send(Cmd::AudioHq(self.settings.audio_hq));
         }
         let rate = self.audio.rate.load(Ordering::Relaxed);
-        let to = if rate == 0 { "PC の再生デバイスの周波数".to_string() } else { format!("PC の再生デバイスの {}kHz ", rate as f32 / 1000.0) };
+        let to = if rate == 0 { "".to_string() } else { format!("（いまは {}kHz）", rate as f32 / 1000.0) };
         ui.label(
             RichText::new(format!(
-                "本体の音（62.5kHz）を、{}に変えて鳴らします。\n標準：処理が軽く、高い音が少しやわらかくなります。\n高品質：高い音まで元のまま出て、にごりも減ります。CPU を少し多く使います。\n録音と録画の音にも使います（次に始めたときから）。MIDI の音は変わりません。",
+                "本体の音（62.5kHz）を、Windows の再生デバイスの周波数{}に合わせて鳴らします。\n標準：処理が軽く、高い音が少しやわらかくなります。\n高品質：高い音まで元のまま出て、にごりも減ります。CPU を少し多く使います。\n録音と録画の音にも使います（次に始めたときから）。MIDI の音は変わりません。",
                 to
             ))
             .color(TEXT_DIM)

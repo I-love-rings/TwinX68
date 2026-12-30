@@ -604,7 +604,7 @@ fn main() {
             return;
         }
     };
-    let clock = if clock_mhz == 0 { model.default_clock_hz() } else { clock_mhz * 1_000_000 };
+    let clock = if clock_mhz == 0 { accel.default_clock_hz(model) } else { clock_mhz * 1_000_000 };
     let cfg = Config { model, ram_mb: ram, clock_hz: clock, midi, fpu, scsi_ext, mmu, accel, himem_mb: himem };
     // 環境変数 X68K_SRAM に SRAM のファイルを指定すると、その中身で始める（動作確認用）
     let sram0 = std::env::var("X68K_SRAM").ok().and_then(|p| std::fs::read(p).ok()).filter(|d| d.len() == 0x4000);

@@ -151,9 +151,19 @@ const XEL030_PERMILLE: [u64; 2] = [2000, 1200];
 /// X68030（とアクセラレータの 68030 以降）から VRAM・I/O をアクセスしたときにかかる時間（ピコ秒）。
 /// 実機の G-RAM は MPU が速くなっても速くならない。X-BASIC で全画面の FILL を 100 回行う時間は、
 /// 10MHz 機 約 22 秒、XVI 約 13 秒、X68030 約 11 秒、040turbo 約 9 秒（Oh!X 1994 年 9 月号 p.89 のグラフ）。
-/// これを「計算の部分は MPU の速さに比例、VRAM の部分は一定」として解くと、X68030 の VRAM は 1 回およそ 400ns
-/// （10MHz 機の 4 クロックと同じ）になる。XVI は 16MHz の 4 クロック（240ns）のままで合う。
+/// X68030 は 1 点あたり 420ns になるので、VRAM は 1 回およそ 400ns とする。
 const SLOW_BUS_PS: u64 = 400_000;
+/// 68000 の機種がグラフィック・テキスト VRAM を 1 回読み書きするのにかかるクロック数。メインメモリの 4 クロックに、
+/// 4 クロックのウェイトが加わる。
+///
+/// スペースハリアーのエンディング（テキスト VRAM から読んでグラフィック VRAM へ書く、を 1 体につき約 60 万回）の
+/// 1 体分の時間を実機の録画で測ると、10MHz で 9.12 秒、22MHz に改造した XVI で 4.02 秒。ウェイトなしの計算では
+/// 8.63 秒と 3.80 秒で、差は 1 点（読みと書き）につき 8.2 クロックと 8.0 クロックだった。止めて待つ場面の空ループの
+/// 長さは同じなので、差は VRAM の分。読みと書きの内訳は測れていないので、同じとみなした（X68030 では実測が同じ）。
+/// 表示期間と帰線期間でも違うはずだが、数値の資料がなく、平均の値で済ませている。
+const VRAM_CYCLES: u64 = 8;
+/// CPU クロックを上げても、VRAM の 1 回の読み書きはこれより短くならない（ピコ秒。上の 22MHz の実測の 8 クロック）
+const VRAM_MIN_PS: u64 = 364_000;
 /// タイマをまとめて進める単位（ナノ秒）。16.7MHz の 68000 のいちばん短い命令（4 クロック＝240ns）より短くしてある。
 const TICK_NS: u32 = 200;
 /// DMA の 1 回の転送（バイトかワード）にかかる時間（ピコ秒）。転送は読み出しと書き込みの 2 サイクルで、
@@ -309,6 +319,9 @@ pub struct X68k {
     sprite_ps: u64,
     #[serde(skip)]
     rom_extra_ps: u64,
+    /// VRAM の 1 回のアクセスに足す時間
+    #[serde(skip)]
+    vram_extra_ps: u64,
     /// メインメモリへの近道が使える範囲（`fast_lo` から `fast_span` バイト）。[`X68k::update_fast`] が決める。
     #[serde(skip)]
     fast_lo: u32,
@@ -555,6 +568,7 @@ impl X68k {
             io_extra_ps: 0,
             sprite_ps: 0,
             rom_extra_ps: 0,
+            vram_extra_ps: 0,
             fast_lo: 0,
             fast_span: 0,
             tick_ns: 0,
@@ -800,10 +814,12 @@ impl X68k {
         if self.fast_mpu() {
             self.io_extra_ps = SLOW_BUS_PS.saturating_sub(4 * self.cycle_ps);
             self.rom_extra_ps = 0;
+            self.vram_extra_ps = self.io_extra_ps;
         } else {
             // 68000 の機種の ROM は、1 回のアクセスに 1 クロックのウェイトが入る（上の $0CB8 の値から）
             self.io_extra_ps = 0;
             self.rom_extra_ps = self.cycle_ps;
+            self.vram_extra_ps = (VRAM_CYCLES * self.cycle_ps).max(VRAM_MIN_PS) - 4 * self.cycle_ps;
         }
     }
 
@@ -1533,6 +1549,16 @@ impl X68k {
         self.dmac.update_irq();
     }
 
+    /// VRAM・I/O・ROM を 1 回読み書きするときに足す時間
+    #[inline]
+    fn access_extra_ps(&self, a: u32) -> u64 {
+        match a {
+            0xF00000.. => self.rom_extra_ps,
+            0xC00000..=0xE7FFFF => self.vram_extra_ps,
+            _ => self.io_extra_ps,
+        }
+    }
+
     /// スプライトのレジスタと PCG・テキストエリアを読み書きするときの待ち時間を足す。表示の回路と時間を分け合って
     /// いるので、表示中（$EB0808 のビット 9 が 1）は長い。最悪で、レジスタが 1.8 QD、PCG が 2.8 QD
     /// （Technical Data Book p.51・54。1 QD は 31kHz で 320ns、15kHz で 800ns）。平均は、X68030 での実測
@@ -2131,12 +2157,16 @@ impl X68k {
         }
     }
 
+    /// $EDxxxx に SRAM があるか。標準の 16KB なら $ED4000 から先には何もなく、読み書きするとバスエラーになる
+    /// （SRAM の ROM 起動アドレスを $ED4000 にして「ROM から起動しない」ようにする使い方がある）
+    #[inline]
+    fn sram_hit(&self, a: u32) -> bool {
+        ((a & 0xFFFF) as usize) < self.sram.len()
+    }
+
     #[inline]
     fn sram_read(&self, a: u32) -> u8 {
         let o = (a & 0xFFFF) as usize;
-        if o >= self.sram.len() {
-            return 0xFF;
-        }
         // メモリサイズは、実際に積んでいる量をいつも見せる
         if (8..12).contains(&o) {
             let size = (self.cfg.ram_mb as u32) << 20;
@@ -2152,10 +2182,11 @@ impl X68k {
             } else {
                 // SCSI が無いのに、SRAM が SCSI ROM の入口を指したままになっていることがある
                 // （SCSI つきの機種で初期化した SRAM を、SCSI なしの構成で使ったとき）。
-                // そのまま飛ぶとバスエラーになるので、ROM 起動なしの既定値を返す。
+                // そのまま飛ぶとバスエラーになるので、ROM 起動なしになる値を返す。IPL ROM の既定値の $BFFFFC は、
+                // メモリが 12MB だと読めてしまって暴走するので、必ずバスエラーになる番地にする。
                 let cur = u32::from_be_bytes([self.sram[12], self.sram[13], self.sram[14], self.sram[15]]);
                 if (0x00FC_0000..0x00FC_0020).contains(&cur) || (0x00EA_0020..0x00EA_0040).contains(&cur) {
-                    return (0x00BF_FFFCu32 >> (8 * (15 - o))) as u8;
+                    return (0x00EE_0000u32 >> (8 * (15 - o))) as u8;
                 }
                 return self.sram[o];
             };
@@ -2223,7 +2254,7 @@ impl X68k {
             return Ok(self.ram[a as usize]);
         }
         if wait && a >= 0xC00000 {
-            self.extra_ps += if a >= 0xF00000 { self.rom_extra_ps } else { self.io_extra_ps };
+            self.extra_ps += self.access_extra_ps(a);
             if a & 0xFF0000 == 0xEB0000 {
                 self.sprite_wait(a);
             }
@@ -2247,12 +2278,12 @@ impl X68k {
                     Err(BusError)
                 }
             }
-            0xED => Ok(self.sram_read(a)),
+            0xED if self.sram_hit(a) => Ok(self.sram_read(a)),
             0xEF if self.polyphon.hit(a) => {
                 self.flush_ticks();
                 self.polyphon.read8(a)
             }
-            0xEE | 0xEF => Err(BusError),
+            0xED..=0xEF => Err(BusError),
             _ => Ok(self.rom_read(a)),
         }
     }
@@ -2278,7 +2309,7 @@ impl X68k {
             return Ok(((self.ram[i] as u16) << 8) | self.ram[i + 1] as u16);
         }
         if wait && a >= 0xC00000 {
-            self.extra_ps += if a >= 0xF00000 { self.rom_extra_ps } else { self.io_extra_ps };
+            self.extra_ps += self.access_extra_ps(a);
             if a & 0xFF0000 == 0xEB0000 {
                 self.sprite_wait(a);
             }
@@ -2308,12 +2339,12 @@ impl X68k {
                     Err(BusError)
                 }
             }
-            0xED => Ok(((self.sram_read(a) as u16) << 8) | self.sram_read(a + 1) as u16),
+            0xED if self.sram_hit(a) => Ok(((self.sram_read(a) as u16) << 8) | self.sram_read(a + 1) as u16),
             0xEF if self.polyphon.hit(a) => {
                 self.flush_ticks();
                 self.polyphon.read16(a)
             }
-            0xEE | 0xEF => Err(BusError),
+            0xED..=0xEF => Err(BusError),
             _ => Ok(((self.rom_read(a) as u16) << 8) | self.rom_read(a + 1) as u16),
         }
     }
@@ -2340,7 +2371,7 @@ impl X68k {
             return Ok(());
         }
         if wait && a >= 0xC00000 {
-            self.extra_ps += if a >= 0xF00000 { self.rom_extra_ps } else { self.io_extra_ps };
+            self.extra_ps += self.access_extra_ps(a);
             if a & 0xFF0000 == 0xEB0000 {
                 self.sprite_wait(a);
             }
@@ -2376,9 +2407,9 @@ impl X68k {
                     Err(BusError)
                 }
             }
-            0xED => {
+            0xED if self.sram_hit(a) => {
                 let o = (a & 0xFFFF) as usize;
-                if o < self.sram.len() && self.sram_we && self.sram[o] != val {
+                if self.sram_we && self.sram[o] != val {
                     self.sram[o] = val;
                     self.sram_dirty = true;
                     // IPL が SRAM を初期化し直しても、SCSI につないだ SASI のディスクの設定は残す
@@ -2392,7 +2423,7 @@ impl X68k {
                 self.flush_ticks();
                 self.polyphon.write8(a, val)
             }
-            0xEE | 0xEF => Err(BusError),
+            0xED..=0xEF => Err(BusError),
             _ => Ok(()),
         }
     }
@@ -2424,7 +2455,7 @@ impl X68k {
             return Ok(());
         }
         if wait && a >= 0xC00000 {
-            self.extra_ps += if a >= 0xF00000 { self.rom_extra_ps } else { self.io_extra_ps };
+            self.extra_ps += self.access_extra_ps(a);
             if a & 0xFF0000 == 0xEB0000 {
                 self.sprite_wait(a);
             }

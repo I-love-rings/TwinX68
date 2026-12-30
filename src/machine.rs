@@ -578,23 +578,26 @@ mod tests {
         }
     }
 
-    /// SRAM は標準で 16KB。64KB 分を渡すと、$EDFFFF まで読み書きできる
+    /// SRAM は標準で 16KB で、その先はバスエラー。64KB 分を渡すと、$EDFFFF まで読み書きできる
     #[test]
     fn sram_64k_mod() {
         for (size, big) in [(0x4000usize, false), (0x1_0000, true)] {
             let cfg = Config { model: Model::X68000, ram_mb: 1, clock_hz: 10_000_000, midi: false, fpu: false, scsi_ext: false, mmu: false, accel: Accel::None, himem_mb: 0 };
             let mut b = X68k::new(cfg, Roms::default(), Some(vec![0u8; size]));
-            b.write8(0xED4000, 0x12).unwrap();
+            assert_eq!(b.write8(0xED4000, 0x12).is_ok(), big);
             b.write8(0xE8E00D, 0x31).unwrap();
             b.write8(0xED3FFF, 0x34).unwrap();
-            b.write8(0xED4000, 0x56).unwrap();
-            b.write16(0xEDFFFE, 0x789A).unwrap();
+            assert_eq!(b.write8(0xED4000, 0x56).is_ok(), big);
+            assert_eq!(b.write16(0xEDFFFE, 0x789A).is_ok(), big);
+            assert_eq!(b.write16(0xED4000, 0x5600).is_ok(), big);
             assert_eq!(b.read8(0xED3FFF).unwrap(), 0x34);
-            assert_eq!(b.read8(0xED4000).unwrap(), if big { 0x56 } else { 0xFF });
-            assert_eq!(b.read16(0xEDFFFE).unwrap(), if big { 0x789A } else { 0xFFFF });
+            assert_eq!(b.read8(0xED4000).ok(), big.then_some(0x56));
+            assert_eq!(b.read16(0xED4000).ok(), big.then_some(0x5600));
+            assert_eq!(b.read16(0xEDFFFE).ok(), big.then_some(0x789A));
+            assert!(b.read16(0xED3FFE).is_ok());
             b.write8(0xE8E00D, 0).unwrap();
-            b.write8(0xEDFFFF, 0).unwrap();
-            assert_eq!(b.read8(0xEDFFFF).unwrap(), if big { 0x9A } else { 0xFF });
+            assert_eq!(b.write8(0xEDFFFF, 0).is_ok(), big);
+            assert_eq!(b.read8(0xEDFFFF).ok(), big.then_some(0x9A));
         }
     }
 
