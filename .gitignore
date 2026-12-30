@@ -1,0 +1,11 @@
+target/
+*.exe
+*.zip
+BIOS/
+disks/
+states/
+capture/
+TwinX68.toml
+SRAM*.DAT
+*.HDS
+*.HDF
