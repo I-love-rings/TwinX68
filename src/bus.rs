@@ -1278,7 +1278,6 @@ impl X68k {
             0 => {
                 // ラスタの始まり（水平同期）
                 self.video.finish_split();
-                self.video.latch_bg();
                 self.video.raster += 1;
                 if self.video.raster >= self.video.vtotal {
                     self.video.raster = 0;
@@ -1315,6 +1314,7 @@ impl X68k {
                 self.line_phase = 2;
             }
             _ => {
+                self.video.latch_bg();
                 self.video.latch_sprites();
                 if self.vdisp {
                     self.video.render_raster();

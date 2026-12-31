@@ -39,6 +39,9 @@ pub struct Video {
     /// いまのラスタで使う BG のレジスタ（`latch_bg`）。`after_load` で作る。
     #[serde(skip)]
     bg_reg: [u16; 16],
+    /// 2 度読みの組の 1 本目を描いたときの BG のレジスタ
+    #[serde(skip)]
+    bg_first: [u16; 16],
     /// ラスタの途中で表示の設定が変わったときの、その位置（ドット）。ここから右はまだ描き直していない
     #[serde(skip)]
     split: Option<usize>,
@@ -132,6 +135,7 @@ impl Video {
             spr_hist: empty_hist(),
             spr_dirty: 0,
             bg_reg: [0; 16],
+            bg_first: [0; 16],
             split: None,
             clip: 0,
             bgr: [0; 16],
@@ -183,6 +187,7 @@ impl Video {
     pub fn after_load(&mut self) {
         *self.spr_hist = [self.spr; 3];
         self.bg_reg = self.bgr;
+        self.bg_first = self.bgr;
         self.split = None;
         self.spr_dirty = 0;
         self.build_lut();
@@ -702,9 +707,10 @@ impl Video {
         }
     }
 
-    /// 水平表示が終わったところで、ラスタごとに呼ぶ。BG のスクロールなどのレジスタは二段になっていて、
-    /// 書いた内容は 1 水平期間に 1 度、表示が終わるころに内部へ移り、次のラスタから効く
-    /// （Technical Data Book p.53）。ラスタ割り込みの中で書いた値は、その次のラスタからになる。
+    /// 水平表示の始まりに、ラスタごとに呼ぶ。BG のスクロールなどのレジスタは二段になっていて、書いた内容は、
+    /// 表示が終わる少し前から次の表示が始まる少し前までのあいだに内部へ移る（Technical Data Book p.53 図 2-18）。
+    /// 帰線期間が終わる前に書けばそのラスタから、表示が始まってから書けば次のラスタから効く。
+    /// A-JAX の 3 面は、ラスタ割り込みで BG を消して、折り返した先の 1 ラインを隠している。
     pub fn latch_bg(&mut self) {
         self.bg_reg = self.bgr;
     }
@@ -758,8 +764,21 @@ impl Video {
         if hf {
             match vd {
                 0 => {
+                    // 同じ行を 2 本続けて走査する。ふつうは 1 本目で描けば足りる。組の途中で BG の設定が変わったときは、
+                    // 実機では走査線 1 本ずつ別の絵になるので、2 本を平均した色にする
                     if line & 1 == 0 {
+                        self.bg_first = self.bg_reg;
                         self.compose(line / 2, line / 2);
+                    } else if self.clip == 0 && self.bg_first != self.bg_reg {
+                        let (y, w) = (line / 2, self.fb_w);
+                        if y < self.fb_h && y < FB_LINES {
+                            let at = y * FB_STRIDE;
+                            let first = self.fb[at..at + w].to_vec();
+                            self.compose(y, y);
+                            for (p, q) in self.fb[at..at + w].iter_mut().zip(first) {
+                                *p = (*p & q) + (((*p ^ q) & 0xFEFE_FEFE) >> 1);
+                            }
+                        }
                     }
                 }
                 1 => self.compose(line, line),
@@ -1421,6 +1440,38 @@ mod tests {
         assert_eq!(v.bg_reg[0], 0);
         v.latch_bg();
         assert_eq!(v.bg_reg[0], 5);
+    }
+
+    #[test]
+    fn bg_change_inside_a_doubled_line() {
+        let mut v = screen();
+        v.update_timing();
+        (v.fb_w, v.fb_h) = (256, 256);
+        v.contrast = 15;
+        v.build_lut();
+        v.latch_sprites();
+        v.vc2 = 0x40;
+        v.pcg[0x4000..0x8000].fill(0); // BG のテキストは全部 0 番の模様
+        v.pcg[..32].fill(0x11);
+        v.pal[256] = 0;
+        v.pal[257] = 0xFFFE;
+        let at = |v: &Video, y: usize| v.fb[y * FB_STRIDE + 8] & 0xFF;
+        let mut run = |on: [bool; 2]| {
+            for (k, on) in on.into_iter().enumerate() {
+                v.bgr[4] = 0x200 | on as u16;
+                v.latch_bg();
+                v.raster = 0x29 + 20 + k as u32;
+                v.render_raster();
+            }
+            at(&v, 10)
+        };
+        let (full, none) = (run([true, true]), run([false, false]));
+        assert!(full > none, "{full} {none}");
+        let half = (full + none) / 2;
+        assert!(run([true, false]).abs_diff(half) <= 1);
+        assert!(run([false, true]).abs_diff(half) <= 1);
+        // 前の行の組の設定は引きずらない
+        assert_eq!(run([true, true]), full);
     }
 
     #[test]

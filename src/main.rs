@@ -385,6 +385,10 @@ struct App {
     /// 上のバーの右側（ボタンの並び）の幅。前のコマで測ったもの
     bar_right_w: f32,
     fullscreen: bool,
+    /// マウスカーソルを見せているか（X68000 のマウスとして使っているあいだの分は含まない）
+    cursor_shown: bool,
+    /// カーソルを消すために自分で ShowCursor(FALSE) を呼んだ回数。見せるときに同じ数だけ戻す
+    cursor_hides: u32,
     /// 一時停止（自分で止めたもの）と早送り
     paused: bool,
     fast: bool,
@@ -735,6 +739,8 @@ impl App {
             captured: false,
             bar_right_w: 420.0,
             fullscreen: false,
+            cursor_shown: true,
+            cursor_hides: 0,
             paused: false,
             fast: false,
             sent_pause: false,
@@ -850,9 +856,24 @@ impl App {
         self.captured = on;
         self.input.mouse_on.store(on, Ordering::Relaxed);
         ctx.send_viewport_cmd(egui::ViewportCommand::CursorGrab(if on { egui::CursorGrab::Confined } else { egui::CursorGrab::None }));
-        ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!on));
+        // 全画面でカーソルを消しているあいだは、つかむのをやめても見せない（見せるのは show_cursor の判断にまかせる）
+        if on || self.cursor_shown {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CursorVisible(!on));
+        }
         if !on {
             self.send(Cmd::MouseButtons(false, false));
+        }
+    }
+
+    /// カーソルが本当に消えているかを Windows に聞いて、出ていれば消す。egui と winit は、ウィンドウの中で
+    /// マウスが動いたという知らせを受けてからしか消さないので、それだけだと全画面にしても残ることがある
+    fn sync_os_cursor(&mut self, hide: bool) {
+        let c = os_cursor();
+        let n = cursor_step(hide, c.as_ref().is_some_and(|c| c.over), c.as_ref().is_some_and(|c| c.showing), self.cursor_hides);
+        while self.cursor_hides != n {
+            let more = n > self.cursor_hides;
+            unsafe { windows_sys::Win32::UI::WindowsAndMessaging::ShowCursor(!more as i32) };
+            if more { self.cursor_hides += 1 } else { self.cursor_hides -= 1 }
         }
     }
 
@@ -3657,7 +3678,7 @@ impl eframe::App for App {
         if self.script.as_mut().map(|s| std::mem::take(&mut s.pos_dump)).unwrap_or(false) {
             let o = ctx.input(|i| i.viewport().outer_rect);
             let i = ctx.input(|i| i.viewport().inner_rect);
-            eprintln!("POS 本体={:?} 内側={:?} 設定={:?} 付けている={} キーボード={:?}", o.map(|o| (o.min.x, o.min.y, o.width(), o.height())), i.map(|i| (i.min.x, i.max.y)), self.settings_now.map(|p| (p.x, p.y)), self.settings_docked, self.kbd_now.map(|p| (p.x, p.y)));
+            eprintln!("POS カーソル={} 消した回数={} 本体={:?} 内側={:?} 設定={:?} 付けている={} キーボード={:?}", self.cursor_shown, self.cursor_hides, o.map(|o| (o.min.x, o.min.y, o.width(), o.height())), i.map(|i| (i.min.x, i.max.y)), self.settings_now.map(|p| (p.x, p.y)), self.settings_docked, self.kbd_now.map(|p| (p.x, p.y)));
         }
 
         // ショートカット
@@ -3738,7 +3759,9 @@ impl eframe::App for App {
 
         // 全画面のときは、マウスを上の端へ持っていったときだけバーを出す
         let show_bar = if self.fullscreen {
-            !self.captured && (ctx.input(|i| i.pointer.hover_pos().map(|p| p.y < 44.0).unwrap_or(false)) || ctx.memory(|m| m.any_popup_open()))
+            // 全画面に切り替えた直後は、egui の持つ位置が前のウィンドウでの位置のままなので、本物の位置も見る
+            let real = os_cursor().is_none_or(|c| !c.over || c.y / ctx.pixels_per_point() < 44.0);
+            !self.captured && (real && ctx.input(|i| i.pointer.hover_pos().map(|p| p.y < 44.0).unwrap_or(false)) || ctx.memory(|m| m.any_popup_open()))
         } else {
             true
         };
@@ -3752,6 +3775,14 @@ impl eframe::App for App {
         self.rewind_bar(ctx);
         self.screen(ctx);
         self.toasts(ctx);
+
+        // 全画面のときはマウスカーソルを消す。マウスで操作するものが出ているあいだだけ見せる
+        let operable = show_bar || self.show_settings || self.rew_pos.is_some() || self.status.error.is_some();
+        self.cursor_shown = show_cursor(self.fullscreen, operable);
+        if !self.cursor_shown || self.captured {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+        self.sync_os_cursor(!self.cursor_shown);
 
         // ボタンなどにキーボードのフォーカスを残さない（キーはエミュレータのもの。設定の中を操作しているあいだは残す）
         if !modal && !self.settings_focused {
@@ -3948,9 +3979,66 @@ impl eframe::App for App {
     }
 }
 
+/// 本物のマウスカーソルの様子。over＝自分のウィンドウの中にある、y＝その中での縦の位置（ピクセル）、showing＝見えている
+struct OsCursor {
+    over: bool,
+    y: f32,
+    showing: bool,
+}
+
+fn os_cursor() -> Option<OsCursor> {
+    use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+    use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let mut i: CURSORINFO = std::mem::zeroed();
+        i.cbSize = std::mem::size_of::<CURSORINFO>() as u32;
+        if GetCursorInfo(&mut i) == 0 {
+            return None;
+        }
+        let w = WindowFromPoint(i.ptScreenPos);
+        let mut p = i.ptScreenPos;
+        let over = !w.is_null() && GetWindowThreadProcessId(w, std::ptr::null_mut()) == GetCurrentThreadId() && ScreenToClient(w, &mut p) != 0;
+        Some(OsCursor { over, y: p.y as f32, showing: i.flags & CURSOR_SHOWING != 0 })
+    }
+}
+
+/// 自分で消した回数を、次にいくつにするか。消したいのに自分のウィンドウの上で見えていれば 1 つ増やし、消さなくてよければ 0 に戻す
+fn cursor_step(hide: bool, over: bool, showing: bool, now: u32) -> u32 {
+    if !hide || !over {
+        0
+    } else if showing && now < 8 {
+        now + 1
+    } else {
+        now
+    }
+}
+
+/// マウスカーソルを見せるか。全画面のときは、マウスで操作するものが出ているあいだだけ見せる
+fn show_cursor(fullscreen: bool, operable: bool) -> bool {
+    !fullscreen || operable
+}
+
 #[cfg(test)]
 mod chip_tests {
-    use super::{share_width, shorten_name};
+    use super::{cursor_step, share_width, shorten_name, show_cursor};
+
+    #[test]
+    fn cursor_hides_only_in_fullscreen() {
+        assert!(show_cursor(false, false) && show_cursor(false, true) && show_cursor(true, true));
+        assert!(!show_cursor(true, false));
+    }
+
+    #[test]
+    fn os_cursor_is_hidden_until_it_really_disappears() {
+        assert_eq!(cursor_step(true, true, true, 0), 1); // 見えていれば消す
+        assert_eq!(cursor_step(true, true, true, 1), 2); // まだ見えていれば、もう一度
+        assert_eq!(cursor_step(true, true, false, 2), 2); // 消えたらそのまま
+        assert_eq!(cursor_step(true, true, true, 8), 8); // 消えなくても際限なく呼ばない
+        assert_eq!(cursor_step(true, false, true, 2), 0); // ほかのウィンドウの上では戻す
+        assert_eq!(cursor_step(false, true, false, 3), 0); // 見せるときは全部戻す
+        assert_eq!(cursor_step(false, true, true, 0), 0);
+    }
 
     #[test]
     fn names_keep_the_disk_label() {
