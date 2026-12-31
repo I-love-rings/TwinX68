@@ -96,6 +96,12 @@ pub struct Settings {
     pub adpcm_double: bool,
     /// フロッピーを実機と同じ速さで読み書きする
     pub fd_real_speed: bool,
+    /// 入れたディスクに合わせて、互換モード・メモリの大きさ・書き込み禁止を自動で決める
+    pub auto_compat: bool,
+    /// フロッピーを入れるときに、起動セクタのウイルスを調べる
+    pub virus_check: bool,
+    /// 見つけたウイルスを、イメージファイルから取り除く
+    pub virus_clean: bool,
     /// 本体の音を PC の標本化周波数に変えるとき、高品質の変換を使う
     pub audio_hq: bool,
     /// 全画面のときの画面比率。"4:3" / "3:2" / "16:9" / "fill"（画面いっぱい）
@@ -196,6 +202,9 @@ impl Default for Settings {
             sprite_limit: true,
             adpcm_double: false,
             fd_real_speed: false,
+            auto_compat: true,
+            virus_check: true,
+            virus_clean: false,
             audio_hq: false,
             fullscreen_aspect: "4:3".into(),
             real_size: true,
@@ -371,10 +380,10 @@ impl Settings {
         }
     }
 
-    /// 互換モードを、入っているディスクに合わせて自動で選ぶか
+    /// 互換モードを、入っているディスクに合わせて自動で選ぶか（自動互換判定を切っていれば、選ばずに通常の起動にする）
     pub fn boot_key_auto(&self) -> bool {
         // XF3〜XF5 に固定していなければ自動（前の版の「使わない」も自動として扱う）
-        self.model() == Model::X68030 && self.accel() != Accel::Xellent30 && !matches!(self.boot_key.as_str(), "xf3" | "xf4" | "xf5")
+        self.auto_compat && self.model() == Model::X68030 && self.accel() != Accel::Xellent30 && !matches!(self.boot_key.as_str(), "xf3" | "xf4" | "xf5")
     }
 
     /// CD-ROM ドライブの SCSI ID を自動で決めるか

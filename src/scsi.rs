@@ -998,7 +998,9 @@ impl Spc {
         // ディスクが無くても受け付けるコマンド
         match op {
             0x1B | 0x1E => {
-                if op == 0x1B && c[4] & 1 == 0 {
+                // START STOP UNIT は、回転を続ける指示（Start=1）でも、鳴っている音楽を終わらせる。
+                // CDDRV.SYS・SUSIE.X は、音楽の停止にこの形を使う。トレイを閉じる指示（LoEj=1・Start=1）だけは何も変えない
+                if op == 0x1B && c[4] & 3 != 3 {
                     self.cd_audio().stop();
                 }
                 self.good();
@@ -1835,6 +1837,24 @@ mod tests {
         assert_eq!(run(&mut spc, &[0x4B, 0, 0, 0, 0, 0, 0, 0, 1, 0]).0, 0);
         listen(&mut spc, 0.52);
         assert_eq!((sub(&mut spc)[1], sub(&mut spc)[1]), (0x13, 0x15));
+        // START STOP UNIT：回転の停止（0）・開始（1）・取り出し（2）で止まり、再開はできない。一時停止中も同じ。トレイを閉じる指示（3）と、取り出しの禁止・許可では止まらない
+        for (cmd, paused, after) in [([0x1B, 0, 0, 0, 0, 0], false, 0x15), ([0x1B, 0, 0, 0, 1, 0], false, 0x15), ([0x1B, 1, 0, 0, 1, 0], true, 0x15), ([0x1B, 0, 0, 0, 2, 0], false, 0x15), ([0x1B, 0, 0, 0, 3, 0], false, 0x11), ([0x1E, 0, 0, 0, 1, 0], false, 0x11), ([0x1E, 0, 0, 0, 0, 0], true, 0x12)] {
+            assert_eq!(run(&mut spc, &[0x48, 0, 0, 0, 2, 1, 0, 3, 1, 0]).0, 0);
+            listen(&mut spc, 0.2);
+            if paused {
+                assert_eq!(run(&mut spc, &[0x4B, 0, 0, 0, 0, 0, 0, 0, 0, 0]).0, 0);
+            }
+            assert_eq!(run(&mut spc, &cmd).0, 0);
+            assert_eq!(sub(&mut spc)[1], after, "{:02X?}", cmd);
+            if after == 0x15 {
+                assert!(listen(&mut spc, 0.2).iter().all(|x| *x == 0.0));
+                assert_eq!(run(&mut spc, &[0x4B, 0, 0, 0, 0, 0, 0, 0, 1, 0]).0, 2);
+            }
+        }
+        // 鳴っていないときに送っても、エラーにならず、次の再生もできる
+        assert_eq!(run(&mut spc, &[0x4E, 0, 0, 0, 0, 0, 0, 0, 0, 0]).0, 0);
+        assert_eq!(run(&mut spc, &[0x1B, 0, 0, 0, 1, 0]).0, 0);
+        assert_eq!(sub(&mut spc)[1], 0x15);
         // MSF で、2 つのトラックにまたがって
         assert_eq!(run(&mut spc, &[0x47, 0, 0, 0, 3, 18, 0, 3, 22, 0]).0, 0);
         let v = listen(&mut spc, 4.0 / 75.0);

@@ -55,6 +55,10 @@ pub enum Cmd {
     AdpcmDouble(bool),
     /// フロッピーを実機と同じ速さで読み書きするか
     FdRealSpeed(bool),
+    /// ディスクに合わせて自動で設定するか（次にディスクを入れたとき・電源投入・リセットから働く）
+    AutoCompat(bool),
+    /// ウイルスを調べるか、見つけたら取り除くか
+    Virus(bool, bool),
     /// 音の変換を高品質にするか
     AudioHq(bool),
     /// FM 音源、ADPCM、CD の音楽
@@ -400,38 +404,114 @@ fn save_sram(base: &Path, model: Model, sram: &[u8]) -> bool {
 
 const SRAM_VIRUS_NOTICE: &str = "SRAM のウイルスを取り除きました\n起動セクタに感染するウイルスが SRAM に入っていたので、起動の設定を標準に戻しました";
 
-/// フロッピーを入れる。起動セクタにウイルスのいるイメージは入れずに、そのドライブを空にして知らせる。
-fn insert_fd(m: &mut Machine, drive: usize, path: &Path) -> Result<(), String> {
-    if let Ok(d) = Disk::load(path) {
-        if virus::disk_infected(&d) {
-            m.eject_floppy(drive);
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            return Err(format!("ウイルスに感染したディスクなので、取り出しました\n{}\n起動セクタに、SRAM に入り込んでほかのディスクへ広がるウイルスがあります", name));
-        }
-    }
-    m.insert_floppy(drive, path).map_err(|e| format!("ディスクを読めません\n{}", e))
+/// ウイルスの検査のしかた
+struct VirusOpt {
+    check: bool,
+    clean: bool,
+    /// 書き込み禁止にしてあるイメージ（ファイルは書き換えない）
+    protect: Vec<String>,
 }
 
-/// 動いているあいだの見回り。SRAM にウイルスが入ったら取り除き、ドライブに感染したディスクがあれば取り出す
+impl VirusOpt {
+    fn new(s: &Settings) -> VirusOpt {
+        VirusOpt { check: s.virus_check, clean: s.virus_check && s.virus_clean, protect: s.protect.clone() }
+    }
+
+    /// 書き込み禁止にしていなければ、イメージファイルからウイルスを取り除く。取り除けたら true
+    fn clean_file(&self, path: &Path) -> bool {
+        protect_index(&self.protect, path).is_none() && virus::clean_file(path).unwrap_or(false)
+    }
+}
+
+const VIRUS_CLEANED: &str = "ウイルスを取り除きました";
+const VIRUS_MEMORY_ONLY: &str = "ファイルは書き込み禁止なので、感染したままです（動かすあいだだけ取り除きます）";
+
+fn virus_eject_note(name: &str, clean: bool) -> String {
+    let more = if clean {
+        "標準の形のディスクでないため、取り除けません"
+    } else {
+        "設定の「ディスク」で「見つけたら取り除く」を入れると、取り除いて使えます"
+    };
+    format!("ウイルスに感染したディスクなので、取り出しました\n{}\n{}", name, more)
+}
+
+/// フロッピーを入れる。起動セクタにウイルスのいるイメージは、取り除いてから入れるか、入れずに知らせる（設定による）。
+/// 入れたときに知らせることがあれば Ok(Some(…))。
+fn insert_fd(m: &mut Machine, drive: usize, path: &Path, opt: &VirusOpt) -> Result<Option<String>, String> {
+    let insert = |m: &mut Machine| m.insert_floppy(drive, path).map_err(|e| format!("ディスクを読めません\n{}", e));
+    // いま入っているのと同じイメージかもしれないので、書き込みを先にファイルへ出してから調べる
+    m.flush_disks();
+    let bad = opt.check && Disk::load(path).map(|d| virus::disk_infected(&d)).unwrap_or(false);
+    if !bad {
+        return insert(m).map(|_| None);
+    }
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    if opt.clean {
+        if opt.clean_file(path) {
+            return insert(m).map(|_| Some(format!("{}\n{}", VIRUS_CLEANED, name)));
+        }
+        // ファイルに書けないときは、入れたディスクの中身からだけ取り除く
+        insert(m)?;
+        if clean_drive(m, drive) {
+            return Ok(Some(format!("{}\n{}\n{}", VIRUS_CLEANED, name, VIRUS_MEMORY_ONLY)));
+        }
+    }
+    drop_drive(m, drive);
+    Err(virus_eject_note(&name, opt.clean))
+}
+
+/// ドライブに入っている（入れている途中の）ディスクに、ウイルスがいるか
+fn drive_infected(m: &Machine, drive: usize) -> bool {
+    m.bus.fdc.drives[drive].disk.as_ref().is_some_and(virus::disk_infected) || m.bus.fdc.pending[drive].as_ref().is_some_and(virus::disk_infected)
+}
+
+/// ドライブに入っている（入れている途中の）ディスクの中身から、ウイルスを取り除く。どこにもいなくなったら true
+fn clean_drive(m: &mut Machine, drive: usize) -> bool {
+    if let Some(d) = m.bus.fdc.drives[drive].disk.as_mut() {
+        virus::clean_disk(d);
+    }
+    if let Some(d) = m.bus.fdc.pending[drive].as_mut() {
+        virus::clean_disk(d);
+    }
+    !drive_infected(m, drive)
+}
+
+/// 感染したディスクを外す。感染した中身はファイルへ出さない
+fn drop_drive(m: &mut Machine, drive: usize) {
+    if let Some(d) = m.bus.fdc.drives[drive].disk.as_mut() {
+        if virus::disk_infected(d) {
+            d.dirty = false;
+        }
+    }
+    m.bus.fdc.pending[drive] = None;
+    m.eject_floppy(drive);
+}
+
+/// 動いているあいだの見回り。SRAM にウイルスが入ったら取り除く（検査を切っていても行う。SRAM に残ると、次に電源を
+/// 入れたときからほかのディスクへ広がるため）。ドライブに感染したディスクがあれば、取り除くか取り出す
 /// （ステートの読み込みなど、入れるときの検査を通らない経路の分）。
-fn virus_sweep(m: &mut Machine, notices: &mut Vec<String>) {
+fn virus_sweep(m: &mut Machine, notices: &mut Vec<String>, opt: &VirusOpt) {
     if virus::clean_sram(&mut m.bus.sram) {
         m.bus.sram_dirty = true;
         notices.push(SRAM_VIRUS_NOTICE.into());
     }
+    if !opt.check {
+        return;
+    }
     for drive in 0..2 {
-        let hit = m.bus.fdc.drives[drive].disk.as_ref().map(virus::disk_infected).unwrap_or(false)
-            || m.bus.fdc.pending[drive].as_ref().map(virus::disk_infected).unwrap_or(false);
-        if hit {
-            let name = m.floppy_path(drive).and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned())).unwrap_or_default();
-            // 書き戻さずに外す（感染した中身をファイルへ出さない）
-            if let Some(d) = m.bus.fdc.drives[drive].disk.as_mut() {
-                d.dirty = false;
-            }
-            m.bus.fdc.pending[drive] = None;
-            m.eject_floppy(drive);
-            notices.push(format!("ウイルスに感染したディスクなので、取り出しました\nドライブ {}：{}", drive, name));
+        if !drive_infected(m, drive) {
+            continue;
         }
+        let path = m.floppy_path(drive).unwrap_or_default();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if opt.clean && clean_drive(m, drive) {
+            opt.clean_file(&path);
+            let left = Disk::load(&path).map(|d| virus::disk_infected(&d)).unwrap_or(false);
+            notices.push(format!("{}\nドライブ {}：{}{}", VIRUS_CLEANED, drive, name, if left { format!("\n{}", VIRUS_MEMORY_ONLY) } else { String::new() }));
+            continue;
+        }
+        drop_drive(m, drive);
+        notices.push(virus_eject_note(&format!("ドライブ {}：{}", drive, name), opt.clean));
     }
 }
 
@@ -630,8 +710,9 @@ impl Emu {
             Ok(mut m) => {
                 for (d, p) in keep_fd.iter().enumerate() {
                     if let Some(p) = p {
-                        if let Err(e) = insert_fd(&mut m, d, p) {
-                            self.notices.push(e);
+                        match insert_fd(&mut m, d, p, &VirusOpt::new(&self.settings)) {
+                            Ok(note) => self.notices.extend(note),
+                            Err(e) => self.notices.push(e),
                         }
                     }
                 }
@@ -661,6 +742,7 @@ impl Emu {
     /// - 書き込み禁止でないと動かないソフト: 書き込み禁止にする
     /// - X68030 の互換モードでないと動かないソフト: 知らせる（切り替えはしない）
     ///
+    /// 自動互換判定を切っているときは、どれも知らせるだけにする。
     /// 知らせは、同じディスクがドライブに入っているあいだは 1 回だけ出す。
     fn check_disks(&mut self) {
         use x68k::compat;
@@ -691,9 +773,17 @@ impl Emu {
             if let Some(i) = info {
                 let max = i.max_ram as usize;
                 if max > 0 && self.settings.ram_mb > max && ram.as_ref().map(|r| max < r.0).unwrap_or(true) {
-                    ram = Some((max, name.clone()));
+                    if self.settings.auto_compat {
+                        ram = Some((max, name.clone()));
+                    } else if new {
+                        notes.push(format!("メモリが {}MB より多いと動きません\n{}\n設定の「メモリ」で減らしてください", max, name));
+                    }
                 }
-                if i.flags & compat::WP != 0 && !disk.write_protect && !self.unprotected.contains(&hash) {
+                if i.flags & compat::WP != 0 && !disk.write_protect && !self.settings.auto_compat {
+                    if new {
+                        notes.push(format!("書き込み禁止にしないと動きません\n{}\nドライブのメニューで「書き込み禁止」にしてください", name));
+                    }
+                } else if i.flags & compat::WP != 0 && !disk.write_protect && !self.unprotected.contains(&hash) {
                     disk.write_protect = true;
                     if new {
                         notes.push(format!("書き込み禁止で読み込みます\n{}", name));
@@ -1283,8 +1373,9 @@ impl Emu {
                     _ => {}
                 }
                 if let Some(m) = self.machine.as_mut() {
-                    match insert_fd(m, drive, &path) {
-                        Ok(()) => {
+                    match insert_fd(m, drive, &path, &VirusOpt::new(&self.settings)) {
+                        Ok(note) => {
+                            self.notices.extend(note);
                             if let Some(disk) = m.bus.fdc.disk_mut(drive) {
                                 let ro = std::fs::metadata(&disk.path).map(|m| m.permissions().readonly()).unwrap_or(false);
                                 disk.write_protect = on || ro;
@@ -1345,6 +1436,11 @@ impl Emu {
                 if let Some(m) = self.machine.as_mut() {
                     m.bus.fdc.real_speed = on;
                 }
+            }
+            Cmd::AutoCompat(on) => self.settings.auto_compat = on,
+            Cmd::Virus(check, clean) => {
+                self.settings.virus_check = check;
+                self.settings.virus_clean = clean;
             }
             Cmd::RealSize(on) => self.settings.real_size = on,
             Cmd::SpriteLimit(on) => {
@@ -1437,8 +1533,9 @@ impl Emu {
                         if m.floppy_path(other).map(|p| same_file(&p, &path)).unwrap_or(false) {
                             m.eject_floppy(other);
                         }
-                        if let Err(e) = insert_fd(m, drive, &path) {
-                            self.notices.push(e);
+                        match insert_fd(m, drive, &path, &VirusOpt::new(&self.settings)) {
+                            Ok(note) => self.notices.extend(note),
+                            Err(e) => self.notices.push(e),
                         }
                         protect_now = true;
                     }
@@ -1761,7 +1858,7 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, ctx: eframe::egui::Context, s
             e.virus_tick += 1;
             if e.virus_tick >= 30 {
                 e.virus_tick = 0;
-                virus_sweep(m, &mut e.notices);
+                virus_sweep(m, &mut e.notices, &VirusOpt::new(&e.settings));
             }
             e.type_step();
             if let Some(err) = e.recorder.as_ref().and_then(|r| r.failure()) {

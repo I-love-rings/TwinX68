@@ -879,6 +879,9 @@ impl App {
         s.sprite_limit = self.settings.sprite_limit;
         s.adpcm_double = self.settings.adpcm_double;
         s.fd_real_speed = self.settings.fd_real_speed;
+        s.auto_compat = self.settings.auto_compat;
+        s.virus_check = self.settings.virus_check;
+        s.virus_clean = self.settings.virus_clean;
         s.audio_hq = self.settings.audio_hq;
         s.fullscreen_aspect = self.settings.fullscreen_aspect.clone();
         s.real_size = self.settings.real_size;
@@ -2820,6 +2823,17 @@ impl App {
                 Accel::None => {}
             }
 
+            ui.label("自動互換判定");
+            let was = self.settings.auto_compat;
+            toggle(ui, &mut self.settings.auto_compat, "ディスクに合わせて設定する").on_hover_text(
+                "入れたディスクに合わせて、互換モード・メモリの大きさ・書き込み禁止を自動で決めます。\n切ると、必要な設定を知らせるだけにします。",
+            );
+            ui.end_row();
+            if self.settings.auto_compat != was {
+                self.send(Cmd::AutoCompat(self.settings.auto_compat));
+                self.save_settings();
+            }
+
             if self.edit.model == "x68030" && accel != Accel::Xellent30 {
             // 実機では XF3〜XF5 を押したまま起動する。68030 に対応していない古いソフトのためのモード
             ui.label("互換モード").on_hover_text("68030 に対応していない古いソフトを動かすためのモードです。\n実機では XF3〜XF5 を押したまま起動します。ここで選ぶと、起動やリセットのたびに押したことにします。");
@@ -2827,7 +2841,8 @@ impl App {
                 "xf3" => "XF3 — X68000 と同じくらいの速さ",
                 "xf4" => "XF4 — X68000 XVI と同じくらいの速さ",
                 "xf5" => "XF5 — 最高速",
-                _ => "自動 — ディスクに合わせる",
+                _ if self.settings.auto_compat => "自動 — ディスクに合わせる",
+                _ => "使わない — 通常の起動",
             };
             // 前の版の「使わない」は、自動として扱う
             if !matches!(self.edit.boot_key.as_str(), "auto" | "xf3" | "xf4" | "xf5") {
@@ -3044,6 +3059,18 @@ impl App {
         );
         if self.settings.fd_real_speed != was {
             self.send(Cmd::FdRealSpeed(self.settings.fd_real_speed));
+        }
+        let was = (self.settings.virus_check, self.settings.virus_clean);
+        toggle(ui, &mut self.settings.virus_check, "ウイルスチェック").on_hover_text(
+            "起動セクタに感染するウイルスがいないか、フロッピーを入れるときに調べます。\n見つけたら、入れずに知らせます。\n切っても、SRAM に入り込んだウイルスは取り除きます。",
+        );
+        ui.add_enabled_ui(self.settings.virus_check, |ui| {
+            toggle(ui, &mut self.settings.virus_clean, "見つけたら取り除く").on_hover_text(
+                "イメージファイルの起動セクタを、自作の起動セクタに書き換えてから入れます。ほかの中身は変えません。\n書き込み禁止のイメージは、ファイルを変えずに、動かすあいだだけ取り除きます。",
+            );
+        });
+        if (self.settings.virus_check, self.settings.virus_clean) != was {
+            self.send(Cmd::Virus(self.settings.virus_check, self.settings.virus_clean));
         }
         section(ui, "ハードディスク（SCSI・SASI）");
         // 初代 X68000 は SASI を内蔵しているので、SCSI ボードがなくても HDF（SASI 用）はつなげる
@@ -3749,6 +3776,9 @@ impl eframe::App for App {
             || self.edit.sprite_limit != self.settings.sprite_limit
             || self.edit.adpcm_double != self.settings.adpcm_double
             || self.edit.fd_real_speed != self.settings.fd_real_speed
+            || self.edit.auto_compat != self.settings.auto_compat
+            || self.edit.virus_check != self.settings.virus_check
+            || self.edit.virus_clean != self.settings.virus_clean
             || self.edit.audio_hq != self.settings.audio_hq
             || self.edit.fullscreen_aspect != self.settings.fullscreen_aspect
             || self.edit.real_size != self.settings.real_size
@@ -3776,6 +3806,9 @@ impl eframe::App for App {
             self.edit.sprite_limit = self.settings.sprite_limit;
             self.edit.adpcm_double = self.settings.adpcm_double;
             self.edit.fd_real_speed = self.settings.fd_real_speed;
+            self.edit.auto_compat = self.settings.auto_compat;
+            self.edit.virus_check = self.settings.virus_check;
+            self.edit.virus_clean = self.settings.virus_clean;
             self.edit.audio_hq = self.settings.audio_hq;
             self.edit.fullscreen_aspect = self.settings.fullscreen_aspect.clone();
             self.edit.real_size = self.settings.real_size;
