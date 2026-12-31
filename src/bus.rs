@@ -153,19 +153,27 @@ const XEL030_PERMILLE: [u64; 2] = [2000, 1200];
 /// 10MHz 機 約 22 秒、XVI 約 13 秒、X68030 約 11 秒、040turbo 約 9 秒（Oh!X 1994 年 9 月号 p.89 のグラフ）。
 /// X68030 は 1 点あたり 420ns になるので、VRAM は 1 回およそ 400ns とする。
 const SLOW_BUS_PS: u64 = 400_000;
-/// 68000 の機種がグラフィック・テキスト VRAM を 1 回読み書きするのにかかるクロック数（100 分の 1 クロック単位）。
-/// メインメモリの 4 クロックに、平均 1.28 クロックのウェイトが加わる（XM6 TypeG の作者 GIMONS 氏の測定。
-/// https://posfie.com/@rentan_org/p/E6DLBPJ に収録。測った機種とクロックの記載はない）。
+/// 68000 の機種が VRAM を 1 回読み書きするのにかかるクロック数（100 分の 1 クロック単位）。テキスト VRAM の読み出しだけは
+/// 下の値を使う。メインメモリの 4 クロックに、平均 1.28 クロックのウェイトが加わる（XM6 TypeG の作者 GIMONS 氏の値。
+/// https://posfie.com/@rentan_org/p/E6DLBPJ に収録。機種とクロック、読み書きの別の記載はない）。
 ///
-/// この値で X-BASIC の全画面 FILL 100 回を動かすと（IOCS.X を組み込んだ状態）、10MHz 機で 22 秒、XVI で 13 秒になり、
-/// 上の Oh!X のグラフと合う。ウェイトなしでは 18 秒と 11 秒、4 クロックのウェイトでは 29 秒と 18 秒になる。
-///
-/// スペースハリアーのエンディングの敵 1 体分は、実機の録画の 9.12 秒（10MHz）に対して 8.79 秒で、まだ 4% 短い。
-/// 残りの原因は分かっていない。表示期間と帰線期間でも違うはずだが、数値の資料がなく、平均の値で済ませている。
+/// 書き込みは、次の実測とも合う。
+/// - X-BASIC の全画面 FILL 100 回（IOCS.X を組み込んだ状態）が 10MHz 機で 22 秒、XVI で 13 秒になり、上の Oh!X の
+///   グラフと合う。ウェイトなしでは 18 秒と 11 秒、4 クロックのウェイトでは 29 秒と 18 秒になる。
+/// - スペースハリアーのエンディングの始めに、グラフィック VRAM だけに書いて画面を 8 段で消すところがある。実機の録画では
+///   1 段が XVI の 10MHz で約 103 ミリ秒、22MHz 改造で約 45 ミリ秒。計算では、ウェイトなしで 90 と 40、1.28 クロックで
+///   99 と 44、4 クロックで 118 と 52 ミリ秒。
 const VRAM_CYCLES_X100: u64 = 528;
-/// CPU クロックを上げても、VRAM の 1 回の読み書きはこれより短くならないとみなす（ピコ秒。XVI の 16.7MHz での 5.28 クロック。
+/// 68000 の機種がテキスト VRAM を 1 回読むのにかかるクロック数（100 分の 1 クロック単位）。資料は見つかっておらず、
+/// 実機の録画から決めた。スペースハリアーのエンディングの敵の絵は、テキスト VRAM から読んでグラフィック VRAM へ書く動作を
+/// 1 体につき約 60 万回くり返す。1 体分は 10MHz で 9.12 秒、22MHz で 4.02 秒で、ウェイトなしの計算（8.62 秒と 3.79 秒）
+/// より、どちらも 1 回の読みと書きにつき約 7.6 クロック長い。書き込みの 1.28 クロックを引いた残りを、読み出しの分とした。
+/// グラフィック VRAM の読み出しは、測れる場面がなく分からない（上の値のままにしてある）。
+const TVRAM_READ_CYCLES_X100: u64 = 1030;
+/// CPU クロックを上げても、VRAM の 1 回の読み書きはこれより短くならないとみなす（ピコ秒。上の値を確かめた 22MHz での時間。
 /// これより速いクロックでの資料はない）
-const VRAM_MIN_PS: u64 = 317_000;
+const VRAM_MIN_PS: u64 = VRAM_CYCLES_X100 * 1_000_000 / 2200;
+const TVRAM_READ_MIN_PS: u64 = TVRAM_READ_CYCLES_X100 * 1_000_000 / 2200;
 /// タイマをまとめて進める単位（ナノ秒）。16.7MHz の 68000 のいちばん短い命令（4 クロック＝240ns）より短くしてある。
 const TICK_NS: u32 = 200;
 /// DMA の 1 回の転送（バイトかワード）にかかる時間（ピコ秒）。転送は読み出しと書き込みの 2 サイクルで、
@@ -324,6 +332,9 @@ pub struct X68k {
     /// VRAM の 1 回のアクセスに足す時間
     #[serde(skip)]
     vram_extra_ps: u64,
+    /// テキスト VRAM を 1 回読むときに足す時間
+    #[serde(skip)]
+    tvram_read_extra_ps: u64,
     /// メインメモリへの近道が使える範囲（`fast_lo` から `fast_span` バイト）。[`X68k::update_fast`] が決める。
     #[serde(skip)]
     fast_lo: u32,
@@ -571,6 +582,7 @@ impl X68k {
             sprite_ps: 0,
             rom_extra_ps: 0,
             vram_extra_ps: 0,
+            tvram_read_extra_ps: 0,
             fast_lo: 0,
             fast_span: 0,
             tick_ns: 0,
@@ -817,11 +829,13 @@ impl X68k {
             self.io_extra_ps = SLOW_BUS_PS.saturating_sub(4 * self.cycle_ps);
             self.rom_extra_ps = 0;
             self.vram_extra_ps = self.io_extra_ps;
+            self.tvram_read_extra_ps = self.io_extra_ps;
         } else {
             // 68000 の機種の ROM は、1 回のアクセスに 1 クロックのウェイトが入る（上の $0CB8 の値から）
             self.io_extra_ps = 0;
             self.rom_extra_ps = self.cycle_ps;
             self.vram_extra_ps = (VRAM_CYCLES_X100 * self.cycle_ps / 100).max(VRAM_MIN_PS) - 4 * self.cycle_ps;
+            self.tvram_read_extra_ps = (TVRAM_READ_CYCLES_X100 * self.cycle_ps / 100).max(TVRAM_READ_MIN_PS) - 4 * self.cycle_ps;
         }
     }
 
@@ -1553,9 +1567,10 @@ impl X68k {
 
     /// VRAM・I/O・ROM を 1 回読み書きするときに足す時間
     #[inline]
-    fn access_extra_ps(&self, a: u32) -> u64 {
+    fn access_extra_ps(&self, a: u32, read: bool) -> u64 {
         match a {
             0xF00000.. => self.rom_extra_ps,
+            0xE00000..=0xE7FFFF if read => self.tvram_read_extra_ps,
             0xC00000..=0xE7FFFF => self.vram_extra_ps,
             _ => self.io_extra_ps,
         }
@@ -2256,7 +2271,7 @@ impl X68k {
             return Ok(self.ram[a as usize]);
         }
         if wait && a >= 0xC00000 {
-            self.extra_ps += self.access_extra_ps(a);
+            self.extra_ps += self.access_extra_ps(a, true);
             if a & 0xFF0000 == 0xEB0000 {
                 self.sprite_wait(a);
             }
@@ -2311,7 +2326,7 @@ impl X68k {
             return Ok(((self.ram[i] as u16) << 8) | self.ram[i + 1] as u16);
         }
         if wait && a >= 0xC00000 {
-            self.extra_ps += self.access_extra_ps(a);
+            self.extra_ps += self.access_extra_ps(a, true);
             if a & 0xFF0000 == 0xEB0000 {
                 self.sprite_wait(a);
             }
@@ -2373,7 +2388,7 @@ impl X68k {
             return Ok(());
         }
         if wait && a >= 0xC00000 {
-            self.extra_ps += self.access_extra_ps(a);
+            self.extra_ps += self.access_extra_ps(a, false);
             if a & 0xFF0000 == 0xEB0000 {
                 self.sprite_wait(a);
             }
@@ -2457,7 +2472,7 @@ impl X68k {
             return Ok(());
         }
         if wait && a >= 0xC00000 {
-            self.extra_ps += self.access_extra_ps(a);
+            self.extra_ps += self.access_extra_ps(a, false);
             if a & 0xFF0000 == 0xEB0000 {
                 self.sprite_wait(a);
             }
