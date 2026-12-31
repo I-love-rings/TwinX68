@@ -2044,6 +2044,7 @@ impl Cpu {
                 self.set_d(reg, 2, cnt as u32);
                 if cnt != 0xFFFF {
                     self.cyc += 2;
+                    bus.dbcc_taken(disp == 0xFFFF_FFFE);
                     return self.jump(base.wrapping_add(disp));
                 }
                 self.cyc += 6;

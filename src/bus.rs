@@ -138,6 +138,14 @@ impl Default for AccelState {
 const M68030_PERMILLE: [u64; 4] = [820, 650, 760, 600];
 /// アクセスウェイト（$E8E009）がかかるアクセスの割合（千分率）。キャッシュに当たったアクセスにはかからない。
 const M68030_MISS_PERMILLE: [u64; 4] = [1000, 350, 750, 100];
+/// 68030 で命令キャッシュが切れているとき、DBcc で 1 回まわるのにかかるクロック数（100 分の 1 クロック単位。25MHz の 1 クロック）。
+/// 分岐のたびに命令を 2 回読み直すので、上の 820（8.2 クロック）より遅い。
+/// - スペースハリアーのエンディングの空ループ：実機の録画（X68030 25MHz）と合うのは 10.3 クロック
+/// - `MOVE.B (A1),(A0)+` と `DBRA` を 65536×256 回：実機 14.26 秒（電脳倶楽部の測定）。この値で 13.6 秒、8.2 クロックでは 12.2 秒
+/// - 同じものを互換モードの 10MHz 相当（ウェイト 10）で：実機 42.05 秒。この値で約 36 秒、これが無いと 30 秒
+const M68030_DBCC_CYCLES_X100: u64 = 1030;
+/// 上の値に、アクセスウェイト 1 段につき足すクロック数（命令の読み直し 2 回分。最初の 1 段は約半分）
+const M68030_DBCC_WAIT_X100: u64 = 200;
 /// 68040（040turbo、25MHz）は Dhrystone 25380 で 10MHz 機の 15.2 倍（電脳倶楽部 92 号）。
 const M68040_CYCLE_PERMILLE: u64 = 165;
 /// 68060（060turbo、50MHz）は Dhrystone 69444〜72500 で 10MHz 機の 42〜43.5 倍（電脳倶楽部 96・105・113 号）、
@@ -151,7 +159,12 @@ const XEL030_PERMILLE: [u64; 2] = [2000, 1200];
 /// X68030（とアクセラレータの 68030 以降）から VRAM・I/O をアクセスしたときにかかる時間（ピコ秒）。
 /// 実機の G-RAM は MPU が速くなっても速くならない。X-BASIC で全画面の FILL を 100 回行う時間は、
 /// 10MHz 機 約 22 秒、XVI 約 13 秒、X68030 約 11 秒、040turbo 約 9 秒（Oh!X 1994 年 9 月号 p.89 のグラフ）。
-/// X68030 は 1 点あたり 420ns になるので、VRAM は 1 回およそ 400ns とする。
+/// 値は X68030（25MHz、キャッシュ切）の次の実測に合わせた。
+/// - スペースハリアーのエンディングの敵 1 体分：実機の録画 3.64 秒。VRAM を約 60 万回ずつ読み書きする
+/// - 上の FILL：この値で 10.6 秒（400ns では 12.2 秒）
+/// - 同じエンディングで画面を 8 段で消すところ：実機の録画で 1 段 約 40 ミリ秒。この値で約 43（400ns では 48）
+const FAST_VRAM_PS: u64 = 310_000;
+/// 同じく I/O を 1 回アクセスしたときにかかる時間（ピコ秒）
 const SLOW_BUS_PS: u64 = 400_000;
 /// 68000 の機種が VRAM を 1 回読み書きするのにかかるクロック数（100 分の 1 クロック単位）。テキスト VRAM の読み出しだけは
 /// 下の値を使う。メインメモリの 4 クロックに、平均 1.28 クロックのウェイトが加わる（XM6 TypeG の作者 GIMONS 氏の値。
@@ -335,6 +348,12 @@ pub struct X68k {
     /// テキスト VRAM を 1 回読むときに足す時間
     #[serde(skip)]
     tvram_read_extra_ps: u64,
+    /// DBcc で 1 回まわるごとに足す時間
+    #[serde(skip)]
+    dbcc_extra_ps: u64,
+    /// 空ループを 10MHz の 68000 に合わせる設定（合わせるのは `Machine` 側）。このときは空ループに上の時間を足さない
+    #[serde(skip)]
+    pub loop_10mhz: bool,
     /// メインメモリへの近道が使える範囲（`fast_lo` から `fast_span` バイト）。[`X68k::update_fast`] が決める。
     #[serde(skip)]
     fast_lo: u32,
@@ -583,6 +602,8 @@ impl X68k {
             rom_extra_ps: 0,
             vram_extra_ps: 0,
             tvram_read_extra_ps: 0,
+            dbcc_extra_ps: 0,
+            loop_10mhz: false,
             fast_lo: 0,
             fast_span: 0,
             tick_ns: 0,
@@ -810,6 +831,16 @@ impl X68k {
         }
     }
 
+    /// DBcc で 1 回まわるごとに足す時間。命令キャッシュを切った X68030 だけ。
+    fn cur_dbcc_extra_ps(&self) -> u64 {
+        if self.cfg.accel != Accel::None || !self.cfg.model.is_030() || self.sysport[5] & 1 != 0 {
+            return 0;
+        }
+        let clk = 1_000_000_000_000u64 / self.cfg.clock_hz.max(1_000_000) as u64;
+        let wait = (M68030_DBCC_WAIT_X100 * (self.sysport[4] & 15) as u64).saturating_sub(M68030_DBCC_WAIT_X100 / 2);
+        (clk * (M68030_DBCC_CYCLES_X100 + wait) / 100).saturating_sub(10 * self.cycle_ps)
+    }
+
     /// 68030 以降の MPU が動いているか（X68030、040turbo・060turbo、Xellent30 の 68030）
     #[inline]
     fn fast_mpu(&self) -> bool {
@@ -825,11 +856,12 @@ impl X68k {
 
     fn update_speed(&mut self) {
         self.cycle_ps = self.cur_cycle_ps();
+        self.dbcc_extra_ps = self.cur_dbcc_extra_ps();
         if self.fast_mpu() {
             self.io_extra_ps = SLOW_BUS_PS.saturating_sub(4 * self.cycle_ps);
             self.rom_extra_ps = 0;
-            self.vram_extra_ps = self.io_extra_ps;
-            self.tvram_read_extra_ps = self.io_extra_ps;
+            self.vram_extra_ps = FAST_VRAM_PS.saturating_sub(4 * self.cycle_ps);
+            self.tvram_read_extra_ps = self.vram_extra_ps;
         } else {
             // 68000 の機種の ROM は、1 回のアクセスに 1 クロックのウェイトが入る（上の $0CB8 の値から）
             self.io_extra_ps = 0;
@@ -2504,6 +2536,13 @@ impl X68k {
 }
 
 impl Bus for X68k {
+    #[inline]
+    fn dbcc_taken(&mut self, own: bool) {
+        if !(own && self.loop_10mhz) {
+            self.extra_ps += self.dbcc_extra_ps;
+        }
+    }
+
     /// ユーザーモードのアクセスを断る番地か。FC2 ピンをカットしてあれば、どこも断らない。
     /// Xellent30 で切るのはボードの 68030 のピンなので、本体の 68000 で動いているあいだは効かない。
     #[inline]

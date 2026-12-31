@@ -1,7 +1,7 @@
 # exe にアイコン（エクスプローラーに出るもの）を入れる。
 #   python build\seticon.py <exe> <PNG（正方形）か、大きさごとの PNG を入れたフォルダ（build\icon）>
 # リソースコンパイラが要らないよう、Windows の UpdateResource で exe に直接書き込む。
-import sys, os, io, struct, ctypes
+import sys, os, io, struct, time, ctypes
 from ctypes import wintypes
 from PIL import Image
 
@@ -24,11 +24,17 @@ k.BeginUpdateResourceW.restype = wintypes.HANDLE
 k.BeginUpdateResourceW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL]
 k.UpdateResourceW.argtypes = [wintypes.HANDLE, ctypes.c_void_p, ctypes.c_void_p, wintypes.WORD, ctypes.c_char_p, wintypes.DWORD]
 k.EndUpdateResourceW.argtypes = [wintypes.HANDLE, wintypes.BOOL]
-h = k.BeginUpdateResourceW(exe, False)
-if not h: raise ctypes.WinError(ctypes.get_last_error())
-ok = True
-for i, (n, d) in enumerate(images):
-    ok &= bool(k.UpdateResourceW(h, 3, i + 1, 0x0409, d, len(d)))       # RT_ICON
-ok &= bool(k.UpdateResourceW(h, 14, 1, 0x0409, grp, len(grp)))            # RT_GROUP_ICON
-if not k.EndUpdateResourceW(h, not ok) or not ok: raise ctypes.WinError(ctypes.get_last_error())
+def put():
+    h = k.BeginUpdateResourceW(exe, False)
+    if not h: return False
+    ok = True
+    for i, (n, d) in enumerate(images):
+        ok &= bool(k.UpdateResourceW(h, 3, i + 1, 0x0409, d, len(d)))       # RT_ICON
+    ok &= bool(k.UpdateResourceW(h, 14, 1, 0x0409, grp, len(grp)))            # RT_GROUP_ICON
+    return bool(k.EndUpdateResourceW(h, not ok)) and ok
+# 作ったばかりの exe は、ウイルス対策ソフトなどが調べているあいだ書き込めないことがあるので、少し待ってやり直す
+for t in range(20):
+    if put(): break
+    e = ctypes.get_last_error(); time.sleep(1)
+else: raise ctypes.WinError(e)
 print('アイコンを入れた', exe)

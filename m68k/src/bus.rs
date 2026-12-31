@@ -21,6 +21,9 @@ pub enum IrqAck {
 /// 68EC030 モードでは、奇数番地のワードを CPU がバイト 2 回に分けてアクセスする）。
 /// ロングワードは CPU が上位ワード・下位ワードの 2 回に分けてアクセスする。
 pub trait Bus {
+    /// DBcc が分岐した（ループを 1 回まわった）。`own` は、自分自身へ飛ぶ空ループのとき true
+    #[inline]
+    fn dbcc_taken(&mut self, _own: bool) {}
     fn read8(&mut self, addr: u32) -> Result<u8, BusError>;
     fn read16(&mut self, addr: u32) -> Result<u16, BusError>;
     fn write8(&mut self, addr: u32, val: u8) -> Result<(), BusError>;

@@ -197,6 +197,7 @@ impl Machine {
             let ret = (0..4).fold(0, |v, k| v << 8 | m68k::Bus::read8(&mut self.bus, sp.wrapping_add(k)).unwrap_or(0) as u32);
             self.pass_log.push((t0, ret));
         }
+        self.bus.loop_10mhz = self.wait_loop;
         let c = if self.cpu.stopped && ipl == 0 {
             self.bus.skip_to_next_event()
         } else {
@@ -827,6 +828,33 @@ mod tests {
             let t = time(m, a, true);
             assert!(t.abs_diff(base) <= base / 20, "{:?} {} {}", a, t, base);
         }
+    }
+
+    #[test]
+    fn dbra_is_slow_without_cache_on_030() {
+        // move.w #999,d0 / dbra d0,* / bra *
+        let code = [0x303C, 999, 0x51C8, 0xFFFE, 0x60FE];
+        // 1 回あたりのナノ秒
+        let time = |wait: u8, cacr: u32, own: bool| {
+            let mut m = machine(Model::X68030, Accel::None, 0, &code);
+            m.wait_loop = own;
+            m.bus.write8(0xE8E009, wait).unwrap();
+            m.bus.set_cacr(cacr);
+            let end = m.cpu.pc + 8;
+            let t = m.bus.now;
+            while m.cpu.pc != end {
+                m.step_once();
+            }
+            (m.bus.now - t) / 1000
+        };
+        let t = time(0, 0, false);
+        assert!((408..418).contains(&t), "{} キャッシュ切：10.3 クロック", t);
+        let t = time(0, 0x2101, false);
+        assert!((238..245).contains(&t), "{} キャッシュ入：6 クロック", t);
+        let t = time(10, 0, false);
+        assert!((1160..1190).contains(&t), "{} 10MHz 相当のウェイト", t);
+        let t = time(10, 0, true);
+        assert!((1190..1210).contains(&t), "{} ROM の空ループ（12 クロック）を 10MHz に合わせる設定が優先", t);
     }
 
     #[test]

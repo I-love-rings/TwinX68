@@ -14,4 +14,5 @@ try {
 $exe = Join-Path $root 'TwinX68.exe'
 Copy-Item (Join-Path $env:CARGO_TARGET_DIR 'release\twinx68.exe') $exe -Force
 python -X utf8 (Join-Path $root 'build\seticon.py') $exe (Join-Path $root 'build\icon')
+if ($LASTEXITCODE -ne 0) { throw 'アイコンを入れられませんでした' }
 "できました: $exe"
