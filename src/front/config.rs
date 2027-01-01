@@ -3,6 +3,8 @@
 use super::joy::{JoyPort, RAPID_FRAMES_MAX};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::time::Duration;
 use x68k::bus::{Accel, Model};
 
 /// ハードディスクの欄の数。SCSI は 7 台まで（有効なディスクを上から数えた番号が ID）、SASI は上から数えて 15 台まで
@@ -29,6 +31,27 @@ pub const ASPECTS: [(&str, &str, f32); 4] = [("4:3", "4:3（標準）", 4.0 / 3.
 
 /// ウィンドウの最初の大きさ（上の帯を除くと 960×720 で 4:3 になる）
 pub const WINDOW_SIZE: [f32; 2] = [960.0, 760.0];
+/// ウィンドウでの画面の出し方（設定の値、表示名）
+pub const DOT_SCALES: [(u32, &str); 3] = [(0, "4:3（標準）"), (1, "ドットバイドット（768×512）"), (2, "ドットバイドット 2 倍（1536×1024）")];
+
+/// ドットバイドットのときに絵を置く場所（モニタの画素。左、上、幅、高さ）。`area` は使える場所（左、上、右、下）。
+/// 横 384・縦 256 以下の画面は 2 倍にして、768×512 の画面と同じくらいの大きさにする。
+/// 選んだ倍率で入らなければ小さい倍率にし、等倍でも入らなければ None（4:3 に縮めて出す）。
+pub fn dot_place(w: usize, h: usize, scale: u32, area: [f32; 4]) -> Option<[f32; 4]> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let (kx, ky) = (if w <= 384 { 2 } else { 1 }, if h <= 256 { 2 } else { 1 });
+    // 拡大率の端数で場所が半端になるので、画素の境目にそろえる
+    let (x0, y0) = ((area[0] - 0.01).ceil(), (area[1] - 0.01).ceil());
+    let (aw, ah) = ((area[2] + 0.01).floor() - x0, (area[3] + 0.01).floor() - y0);
+    (1..=scale).rev().find_map(|n| {
+        let (pw, ph) = ((w * kx) as f32 * n as f32, (h * ky) as f32 * n as f32);
+        // 端数の丸めで 1 画素だけ足りないのは、はみ出させて等倍を守る
+        (pw <= aw + 1.0 && ph <= ah + 1.0).then(|| [x0 + ((aw - pw) / 2.0).floor().max(0.0), y0 + ((ah - ph) / 2.0).floor().max(0.0), pw, ph])
+    })
+}
+
 /// 画面の下に出す、巻き戻しのシークバーの高さ
 pub const REWIND_BAR_H: f32 = 32.0;
 
@@ -106,6 +129,8 @@ pub struct Settings {
     pub audio_hq: bool,
     /// 全画面のときの画面比率。"4:3" / "3:2" / "16:9" / "fill"（画面いっぱい）
     pub fullscreen_aspect: String,
+    /// ウィンドウでの画面の出し方。0 は 4:3、1 はドットバイドット、2 はその 2 倍
+    pub dot_scale: u32,
     /// 絵の幅と高さを、実機のモニタに映る大きさに合わせる。切ると、いつも画面いっぱいに広げる
     pub real_size: bool,
     /// スクリーンショットを画面の比率（4:3 の 1024×768）に合わせる。切ると、本体の画素のまま。
@@ -207,6 +232,7 @@ impl Default for Settings {
             virus_clean: false,
             audio_hq: false,
             fullscreen_aspect: "4:3".into(),
+            dot_scale: 0,
             real_size: true,
             shot_fit: true,
             rec_midi: "auto".into(),
@@ -274,20 +300,22 @@ impl Settings {
         (s, broken)
     }
 
-    /// 設定を書く。書いている途中で止まっても元の設定が残るように、別の名前で書いてから入れ替える。
+    /// 設定をその場で書く。ディスクが遅いと終わるまで待つので、画面を描くスレッドからは SettingsSaver を使う。
+    #[cfg(test)]
     pub fn save(&self, base: &Path) -> bool {
-        let Ok(t) = toml::to_string_pretty(self) else { return false };
-        let (file, tmp) = (base.join(SETTINGS_FILE), base.join("TwinX68.toml.tmp"));
-        if std::fs::write(&tmp, &t).is_ok() && std::fs::rename(&tmp, &file).is_ok() {
-            return true;
-        }
-        let _ = std::fs::remove_file(&tmp);
-        std::fs::write(&file, t).is_ok()
+        self.text().is_some_and(|t| write_settings(base, &t))
+    }
+
+    fn text(&self) -> Option<String> {
+        toml::to_string_pretty(self).ok()
     }
 
     pub fn normalize(&mut self) {
         if !ASPECTS.iter().any(|a| a.0 == self.fullscreen_aspect) {
             self.fullscreen_aspect = "4:3".into();
+        }
+        if !DOT_SCALES.iter().any(|d| d.0 == self.dot_scale) {
+            self.dot_scale = 0;
         }
         if !["x68000", "xvi", "compact", "x68030"].contains(&self.model.as_str()) {
             self.model = "x68000".into();
@@ -497,6 +525,194 @@ pub fn model_key(m: Model) -> &'static str {
         Model::Xvi => "xvi",
         Model::Compact => "compact",
         Model::X68030 => "x68030",
+    }
+}
+
+/// 設定を書く。書いている途中で止まっても元の設定が残るように、別の名前で書いてから入れ替える。
+fn write_settings(base: &Path, t: &str) -> bool {
+    let (file, tmp) = (base.join(SETTINGS_FILE), base.join("TwinX68.toml.tmp"));
+    if std::fs::write(&tmp, t).is_ok() && std::fs::rename(&tmp, &file).is_ok() {
+        return true;
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(&file, t).is_ok()
+}
+
+#[derive(Default)]
+struct SaveState {
+    /// まだ書いていない最新の設定。続けて頼まれたら、古いほうは書かずに捨てる
+    next: Option<String>,
+    writing: bool,
+    /// 最後に書いた結果（失敗なら true）
+    failed: bool,
+    quit: bool,
+}
+
+/// 設定を裏のスレッドで書く。保存先のドライブが詰まって書き込みが返ってこなくても、画面は固まらない。
+pub struct SettingsSaver {
+    shared: Arc<(Mutex<SaveState>, Condvar)>,
+}
+
+impl SettingsSaver {
+    pub fn new(base: &Path) -> Self {
+        let base = base.to_path_buf();
+        Self::with_writer(move |t| write_settings(&base, t))
+    }
+
+    fn with_writer(write: impl Fn(&str) -> bool + Send + 'static) -> Self {
+        let shared = Arc::new((Mutex::new(SaveState::default()), Condvar::new()));
+        let s = shared.clone();
+        std::thread::spawn(move || {
+            let (m, cv) = &*s;
+            let mut g = lock(m);
+            loop {
+                if let Some(t) = g.next.take() {
+                    g.writing = true;
+                    drop(g);
+                    let ok = write(&t);
+                    g = lock(m);
+                    g.writing = false;
+                    g.failed = !ok;
+                    cv.notify_all();
+                } else if g.quit {
+                    return;
+                } else {
+                    g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+            }
+        });
+        Self { shared }
+    }
+
+    /// 保存を頼む。待たずに戻る。
+    pub fn request(&self, s: &Settings) {
+        let Some(t) = s.text() else { return };
+        lock(&self.shared.0).next = Some(t);
+        self.shared.1.notify_all();
+    }
+
+    /// 最後の保存に失敗しているか
+    pub fn failed(&self) -> bool {
+        lock(&self.shared.0).failed
+    }
+
+    /// 頼んだ保存が全部終わるまで、長くても `limit` だけ待つ。終わったら true。
+    pub fn finish(&self, limit: Duration) -> bool {
+        let (m, cv) = &*self.shared;
+        let r = cv.wait_timeout_while(lock(m), limit, |g| g.next.is_some() || g.writing);
+        let (g, _) = r.unwrap_or_else(|e| e.into_inner());
+        g.next.is_none() && !g.writing
+    }
+}
+
+impl Drop for SettingsSaver {
+    fn drop(&mut self) {
+        lock(&self.shared.0).quit = true;
+        self.shared.1.notify_all();
+    }
+}
+
+fn lock(m: &Mutex<SaveState>) -> MutexGuard<'_, SaveState> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+mod dot_tests {
+    use super::*;
+
+    #[test]
+    fn whole_multiples() {
+        // 768×512 の場所に、画面モードごとに何画素で出すか
+        let a = [0.0, 40.0, 768.0, 552.0];
+        for (w, h, want) in [(768, 512, [0.0, 40.0, 768.0, 512.0]), (512, 512, [128.0, 40.0, 512.0, 512.0]), (256, 256, [128.0, 40.0, 512.0, 512.0]), (384, 256, [0.0, 40.0, 768.0, 512.0]), (256, 240, [128.0, 56.0, 512.0, 480.0]), (640, 480, [64.0, 56.0, 640.0, 480.0]), (512, 256, [128.0, 40.0, 512.0, 512.0])] {
+            assert_eq!(dot_place(w, h, 1, a), Some(want), "{w}x{h}");
+        }
+        assert_eq!(dot_place(768, 512, 2, [0.0, 40.0, 1536.0, 1064.0]), Some([0.0, 40.0, 1536.0, 1024.0]));
+        assert_eq!(dot_place(1024, 848, 2, [0.0, 40.0, 1536.0, 1064.0]), Some([256.0, 128.0, 1024.0, 848.0]));
+    }
+
+    #[test]
+    fn too_small_or_odd() {
+        // 2 倍が入らなければ等倍、等倍も入らなければ None
+        assert_eq!(dot_place(768, 512, 2, [0.0, 0.0, 1000.0, 700.0]), Some([116.0, 94.0, 768.0, 512.0]));
+        assert_eq!(dot_place(768, 512, 1, [0.0, 0.0, 700.0, 512.0]), None);
+        assert_eq!(dot_place(1024, 848, 1, [0.0, 0.0, 768.0, 512.0]), None);
+        for (w, h, n) in [(0, 512, 1), (768, 0, 1), (768, 512, 0)] {
+            assert_eq!(dot_place(w, h, n, [0.0, 0.0, 800.0, 600.0]), None);
+        }
+        assert_eq!(dot_place(768, 512, 1, [0.0, 0.0, -5.0, f32::NAN]), None);
+        // 拡大率 125% などで端数が出ても、画素の境目から始まる
+        let p = dot_place(768, 512, 1, [0.0, 49.5, 768.4, 561.7]).unwrap();
+        assert_eq!(p, [0.0, 50.0, 768.0, 512.0]);
+        let mut s = Settings { dot_scale: 9, ..Default::default() };
+        s.normalize();
+        assert_eq!(s.dot_scale, 0);
+    }
+}
+
+#[cfg(test)]
+mod saver_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    fn named(n: u32) -> Settings {
+        Settings { rapid_frames: n as _, ..Default::default() }
+    }
+
+    #[test]
+    fn stuck_drive_does_not_block_and_last_request_wins() {
+        // 書き込みが返ってこないドライブ：合図を送るまで 1 回目の書き込みを止めておく
+        let (go, wait) = mpsc::channel::<()>();
+        let done = Arc::new(Mutex::new(Vec::new()));
+        let d = done.clone();
+        let s = SettingsSaver::with_writer(move |t| {
+            let _ = wait.recv();
+            d.lock().unwrap().push(t.to_string());
+            true
+        });
+        let t0 = Instant::now();
+        for n in 1..=5 {
+            s.request(&named(n));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(!s.failed());
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        assert!(!s.finish(Duration::from_millis(50))); // 詰まっていても、決めた時間で戻る
+        go.send(()).unwrap();
+        go.send(()).unwrap();
+        assert!(s.finish(Duration::from_secs(5)));
+        // 1 回目と、たまった中でいちばん新しい 1 回だけを書く
+        assert_eq!(*done.lock().unwrap(), vec![named(1).text().unwrap(), named(5).text().unwrap()]);
+    }
+
+    #[test]
+    fn failure_is_reported_and_cleared() {
+        let ok = Arc::new(Mutex::new(false));
+        let o = ok.clone();
+        let s = SettingsSaver::with_writer(move |_| *o.lock().unwrap());
+        assert!(s.finish(Duration::ZERO)); // 何も頼んでいなければ、すぐ終わる
+        s.request(&named(1));
+        assert!(s.finish(Duration::from_secs(5)) && s.failed());
+        *ok.lock().unwrap() = true;
+        s.request(&named(1));
+        assert!(s.finish(Duration::from_secs(5)) && !s.failed());
+    }
+
+    #[test]
+    fn real_files() {
+        let dir = std::env::temp_dir().join(format!("twinx68_saver_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let s = SettingsSaver::new(&dir);
+        s.request(&named(7));
+        assert!(s.finish(Duration::from_secs(5)) && !s.failed());
+        assert_eq!(std::fs::read_to_string(dir.join(SETTINGS_FILE)).unwrap(), named(7).text().unwrap());
+        assert!(!dir.join("TwinX68.toml.tmp").exists());
+        // 無いフォルダには書けない
+        let bad = SettingsSaver::new(&dir.join("無い"));
+        bad.request(&named(7));
+        assert!(bad.finish(Duration::from_secs(5)) && bad.failed());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
 

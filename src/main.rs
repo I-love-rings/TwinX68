@@ -9,7 +9,7 @@ use egui::text::LayoutJob;
 use egui::{Align, Align2, Color32, CornerRadius, FontId, Frame, Margin, Rect, RichText, Sense, Stroke, TextFormat, TextureHandle, TextureOptions};
 use front::audio::{self, AudioOut, AudioShared};
 use x68k::bus::Accel;
-use front::config::{self, Settings, HD_SLOTS};
+use front::config::{self, Settings, SettingsSaver, HD_SLOTS};
 use front::emu::{self, Cmd, Shared, Status};
 use front::input::{self, InputShared};
 use front::joy::{self, Held, PadRaw};
@@ -75,11 +75,9 @@ fn main() -> eframe::Result {
     install_crash_report(base.clone());
     let (mut settings, broken) = Settings::load(&base);
     let mut notices = Vec::new();
-    // 書けない場所に置かれていたら、終わるときまで待たずに、始めに知らせる
-    let save_failed = !settings.save(&base);
-    if save_failed {
-        notices.push(NOT_WRITABLE.to_string());
-    }
+    // 書けない場所に置かれていたら、終わるときまで待たずに、始めに知らせる（結果は App::update で見る）
+    let saver = SettingsSaver::new(&base);
+    saver.request(&settings);
     if broken {
         notices.push(format!("設定ファイル（{}）を読めないので、初期の設定で始めました\n元のファイルは「{}」に残してあります", config::SETTINGS_FILE, config::SETTINGS_BROKEN));
     }
@@ -123,14 +121,15 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport,
         vsync: true,
+        // 本体の画面の色をそのまま出す（入れると、全体に明るさ 1 段分のざらつきが足される）
+        dithering: false,
         ..Default::default()
     };
     let r = eframe::run_native("TwinX68", options, Box::new(move |cc| {
-        let mut app = App::new(cc, base, settings, fd);
+        let mut app = App::new(cc, base, settings, saver, fd);
         for n in notices {
             app.toast(n);
         }
-        app.save_failed = save_failed;
         Ok(Box::new(app))
     }));
     if let Err(e) = &r {
@@ -375,10 +374,16 @@ struct App {
     tex_serial: u64,
     tex_smooth: bool,
     toasts: Vec<(String, Instant)>,
+    saver: SettingsSaver,
     /// 設定ファイルに書けなかったことを知らせ済み
     save_failed: bool,
     /// エミュレータの画面を出している領域（知らせをこの中に出す）
     view_rect: Rect,
+    view_extra: egui::Vec2,
+    /// いまのウィンドウが合わせてある、画面の出し方（settings.dot_scale が変わったら合わせ直す）
+    dot_now: u32,
+    /// 絵の場所がちょうどの大きさになるまで、ウィンドウの大きさを直す残りの回数
+    dot_fit: u32,
     pending: Option<Action>,
 
     captured: bool,
@@ -424,6 +429,8 @@ struct App {
     rew_hits: u32,
     /// エミュレータへ最後に伝えた、巻き戻しの記録をするか
     rew_told: bool,
+    /// 全画面の巻き戻し中に、マウスが動いたかを見る
+    rew_mouse: MouseWatch,
     /// 割り当てるキーを待っているなら、巻き戻し（true）か再開（false）か
     key_wait: Option<bool>,
     script: Option<UiScript>,
@@ -660,7 +667,7 @@ impl App {
         }
     }
 
-    fn new(cc: &eframe::CreationContext<'_>, base: PathBuf, settings: Settings, fd: [Option<PathBuf>; 2]) -> Self {
+    fn new(cc: &eframe::CreationContext<'_>, base: PathBuf, settings: Settings, saver: SettingsSaver, fd: [Option<PathBuf>; 2]) -> Self {
         setup_fonts(&cc.egui_ctx);
         setup_style(&cc.egui_ctx);
         set_window_icons();
@@ -733,8 +740,12 @@ impl App {
             tex_serial: 0,
             tex_smooth: true,
             toasts: Vec::new(),
+            saver,
             save_failed: false,
             view_rect: Rect::NOTHING,
+            view_extra: egui::Vec2::ZERO,
+            dot_now: 0,
+            dot_fit: 0,
             pending: None,
             captured: false,
             bar_right_w: 420.0,
@@ -761,6 +772,7 @@ impl App {
             rew_block: false,
             rew_hits: 0,
             rew_told: rewind0,
+            rew_mouse: MouseWatch::default(),
             key_wait: None,
             script: UiScript::from_env(),
         };
@@ -783,13 +795,16 @@ impl App {
     }
 
     fn save_settings(&mut self) {
-        if self.settings.save(&self.base) {
-            self.save_failed = false;
-        } else if !self.save_failed {
-            // 何度も出さないように、書けなくなった最初の 1 回だけ知らせる
-            self.save_failed = true;
+        self.saver.request(&self.settings);
+    }
+
+    /// 裏での保存の結果を見る。何度も出さないように、書けなくなった最初の 1 回だけ知らせる。
+    fn check_saved(&mut self) {
+        let failed = self.saver.failed();
+        if failed && !self.save_failed {
             self.toast(NOT_WRITABLE);
         }
+        self.save_failed = failed;
     }
 
     fn insert_fd(&mut self, drive: usize, path: PathBuf) {
@@ -905,6 +920,7 @@ impl App {
         s.virus_clean = self.settings.virus_clean;
         s.audio_hq = self.settings.audio_hq;
         s.fullscreen_aspect = self.settings.fullscreen_aspect.clone();
+        s.dot_scale = self.settings.dot_scale;
         s.real_size = self.settings.real_size;
         s.shot_fit = self.settings.shot_fit;
         s.rec_midi = self.settings.rec_midi.clone();
@@ -1747,7 +1763,7 @@ impl App {
         let r = if area.hovered() || self.rew_pos.is_some() { 7.5 } else { 5.5 };
         p.circle_filled(egui::pos2(x_of(pos), cy), r, if usable { Color32::WHITE } else { Color32::from_gray(120) });
         // つかむ前に、そこが何秒前かを出す
-        if usable && area.hovered() && !area.is_pointer_button_down_on() {
+        if usable && self.cursor_shown && area.hovered() && !area.is_pointer_button_down_on() {
             if let Some(h) = area.hover_pos() {
                 let sec = ((rail.right() - h.x) / rail.width() * SPAN).clamp(0.0, len);
                 area.clone().show_tooltip_text(format!("{:.1} 秒前", sec));
@@ -1837,6 +1853,13 @@ impl App {
                 ui.close_menu();
             }
             ui.separator();
+            ui.label(RichText::new("ウィンドウのときの画面").color(TEXT_DIM).size(12.5));
+            for (n, name) in config::DOT_SCALES {
+                if ui.radio(self.settings.dot_scale == n, name).clicked() {
+                    self.settings.dot_scale = n;
+                }
+            }
+            ui.separator();
             ui.label(RichText::new("全画面のときの画面比率").color(TEXT_DIM).size(12.5));
             for (key, name, _) in config::ASPECTS {
                 if ui.radio(self.settings.fullscreen_aspect == key, name).clicked() {
@@ -1846,9 +1869,13 @@ impl App {
         });
     }
 
-    /// ウィンドウを最初の大きさに戻す（最大化していたら解除する）
+    /// ウィンドウを、画面の出し方に合った大きさにする（最大化していたら解除する）
     fn reset_window_size(&mut self, ctx: &egui::Context) {
         ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(false));
+        if self.settings.dot_scale > 0 {
+            self.dot_fit = 30;
+            return;
+        }
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(config::WINDOW_SIZE[0], config::WINDOW_SIZE[1])));
         // 設定を開いたままだと、元の大きさの中に設定が入って画面が狭くなるので、設定は閉じる
         // （幅はここで決めたので、閉じるときの「広げた分を戻す」はしない）
@@ -1857,6 +1884,42 @@ impl App {
         self.settings_grew = 0.0;
         // キーボードを出しているなら、次のコマでその分だけ広げ直す
         self.kbd_grew = 0.0;
+    }
+
+    /// 画面の出し方が変わったら、絵の場所がちょうどの大きさになるようにウィンドウを広げる・縮める。
+    /// 設定やキーボードも同じウィンドウの中に並ぶので、絵の場所に足りない分だけを足す。
+    fn fit_dot(&mut self, ctx: &egui::Context) {
+        if self.dot_now != self.settings.dot_scale {
+            self.dot_now = self.settings.dot_scale;
+            self.dot_fit = 30;
+        }
+        let (inner, big, monitor) = ctx.input(|i| {
+            let v = i.viewport();
+            (v.inner_rect, v.fullscreen.unwrap_or(false) || v.maximized.unwrap_or(false), v.monitor_size)
+        });
+        let Some(inner) = inner else { return };
+        if self.dot_fit == 0 || big || self.fullscreen || !self.view_rect.is_positive() {
+            return;
+        }
+        self.dot_fit -= 1;
+        let (ppp, v) = (ctx.pixels_per_point(), self.view_rect);
+        // 絵のほか（上の帯・設定・キーボード）が使っている分。絵の場所と同じコマで測ったもの
+        let extra = self.view_extra;
+        let mut want = egui::vec2(config::WINDOW_SIZE[0], config::WINDOW_SIZE[1] - 40.0);
+        for n in (1..=self.settings.dot_scale).rev() {
+            want = egui::vec2(((v.min.x * ppp).ceil() + 768.0 * n as f32) / ppp - v.min.x, ((v.min.y * ppp).ceil() + 512.0 * n as f32) / ppp - v.min.y);
+            // モニタに入りきらない倍率は使わない
+            if monitor.is_none_or(|m| want.x + extra.x <= m.x && want.y + extra.y <= m.y) {
+                break;
+            }
+        }
+        let near = |a: egui::Vec2, b: egui::Vec2| (a.x - b.x).abs() * ppp < 1.0 && (a.y - b.y).abs() * ppp < 1.0;
+        if near(want, v.size()) && near(want + extra, inner.size()) {
+            self.dot_fit = 0;
+            return;
+        }
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(want + extra));
+        ctx.request_repaint();
     }
 
     /// 画面を置く場所。ウィンドウのときは 4:3、全画面のときは選んだ比率で、中央に置く。
@@ -2514,29 +2577,38 @@ impl App {
 
             // 新しい画面が来ていたらテクスチャを差し替える
             let place;
+            let ppp = ctx.pixels_per_point();
+            let dot;
             {
                 let f = match self.shared.frame.lock() {
                     Ok(f) => f,
                     Err(e) => e.into_inner(),
                 };
                 place = if self.settings.real_size { f.place } else { x68k::video::FULL };
-                let changed = f.serial != self.tex_serial || self.tex_smooth != self.settings.smooth;
+                let scale = if self.fullscreen { 0 } else { self.settings.dot_scale };
+                dot = config::dot_place(f.w, f.h, scale, [avail.min.x * ppp, avail.min.y * ppp, avail.max.x * ppp, avail.max.y * ppp]);
+                let smooth = self.settings.smooth && dot.is_none();
+                let changed = f.serial != self.tex_serial || self.tex_smooth != smooth;
                 if changed && f.w > 0 && f.h > 0 && f.pix.len() >= f.w * f.h {
                     // 画素は R, G, B, A の順のバイト列になっている
                     let bytes = unsafe { std::slice::from_raw_parts(f.pix.as_ptr() as *const u8, f.w * f.h * 4) };
                     let img = egui::ColorImage::from_rgba_premultiplied([f.w, f.h], bytes);
-                    let opts = if self.settings.smooth { TextureOptions::LINEAR } else { TextureOptions::NEAREST };
+                    let opts = if smooth { TextureOptions::LINEAR } else { TextureOptions::NEAREST };
                     match self.tex.as_mut() {
                         Some(t) => t.set(img, opts),
                         None => self.tex = Some(ctx.load_texture("screen", img, opts)),
                     }
                     self.tex_serial = f.serial;
-                    self.tex_smooth = self.settings.smooth;
+                    self.tex_smooth = smooth;
                 }
             }
 
             self.view_rect = avail;
-            let rect = self.screen_rect(avail);
+            self.view_extra = ui.ctx().screen_rect().size() - avail.size();
+            let (rect, place) = match dot {
+                Some([x, y, w, h]) => (Rect::from_min_size(egui::pos2(x / ppp, y / ppp), egui::vec2(w / ppp, h / ppp)), x68k::video::FULL),
+                None => (self.screen_rect(avail), place),
+            };
             if let (Some(t), false) = (self.tex.as_ref(), self.status.power_off) {
                 let [x, y, w, h] = place;
                 let pic = Rect::from_min_size(rect.min + rect.size() * egui::vec2(x, y), rect.size() * egui::vec2(w, h));
@@ -3348,9 +3420,11 @@ impl App {
 
     fn settings_screen(&mut self, ui: &mut egui::Ui) {
         section(ui, "画面");
-        toggle(ui, &mut self.settings.smooth, "なめらかに拡大する");
+        // ドットバイドットのウィンドウでは使わないので、効く場面を書き添える
+        let dot = self.settings.dot_scale > 0;
+        toggle(ui, &mut self.settings.smooth, if dot { "なめらかに拡大する（4:3 と全画面のときだけ）" } else { "なめらかに拡大する" });
         let was = self.settings.real_size;
-        toggle(ui, &mut self.settings.real_size, "絵の幅と高さを実機のモニタに合わせる").on_hover_text(
+        toggle(ui, &mut self.settings.real_size, if dot { "絵の幅と高さを実機のモニタに合わせる（4:3 と全画面のときだけ）" } else { "絵の幅と高さを実機のモニタに合わせる" }).on_hover_text(
             "実機のモニタと同じように、ソフトごとの画面の設定に合わせた大きさで映します。\n左右や上下に黒い余白が出るソフトがあります（ぷよぷよなど）。\n切ると、どのソフトも画面いっぱいに広げます。\nスクリーンショット（画面の比率に合わせる）と録画にも使います。",
         );
         if self.settings.real_size != was {
@@ -3362,6 +3436,16 @@ impl App {
             self.send(Cmd::SpriteLimit(self.settings.sprite_limit));
         }
         egui::Grid::new("g_input").num_columns(2).spacing([18.0, 9.0]).min_col_width(110.0).show(ui, |ui| {
+            ui.label("ウィンドウの画面");
+            let current = config::DOT_SCALES.iter().find(|d| d.0 == self.settings.dot_scale).map(|d| d.1).unwrap_or("4:3");
+            egui::ComboBox::from_id_salt("c_dot").width(250.0).selected_text(current).show_ui(ui, |ui| {
+                for (n, name) in config::DOT_SCALES {
+                    ui.selectable_value(&mut self.settings.dot_scale, n, name);
+                }
+            }).response.on_hover_text(
+                "ドットバイドットは、X68000 の 1 ドットをモニタの画素ちょうど 1 個（2 倍なら 2×2 個）で映します。\nくっきりしますが、実機より少し横に広く見えます。横 384・縦 256 ドット以下の画面は、さらに 2 倍にします。\nこのあいだは「なめらかに拡大する」と「絵の幅と高さを実機のモニタに合わせる」は使いません。\nウィンドウに入りきらないときは、4:3 に縮めて映します。",
+            );
+            ui.end_row();
             ui.label("全画面の画面比率");
             let current = config::ASPECTS.iter().find(|a| a.0 == self.settings.fullscreen_aspect).map(|a| a.1).unwrap_or("4:3");
             egui::ComboBox::from_id_salt("c_aspect").selected_text(current).show_ui(ui, |ui| {
@@ -3609,6 +3693,7 @@ impl eframe::App for App {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.check_saved();
         // エミュレータ側の状態を受け取る
         {
             let mut st = match self.shared.status.lock() {
@@ -3663,6 +3748,7 @@ impl eframe::App for App {
         }
 
         self.ui_pool_swap();
+        self.fit_dot(ctx);
         if self.script.as_mut().map(|s| std::mem::take(&mut s.open_settings)).unwrap_or(false) {
             self.open_settings();
         }
@@ -3777,7 +3863,10 @@ impl eframe::App for App {
         self.toasts(ctx);
 
         // 全画面のときはマウスカーソルを消す。マウスで操作するものが出ているあいだだけ見せる
-        let operable = show_bar || self.show_settings || self.rew_pos.is_some() || self.status.error.is_some();
+        // 巻き戻しはボタンやキーでもするので、マウスを動かしたあとの少しのあいだだけ見せる（シークバーを動かせるように）
+        let held = ctx.input(|i| i.pointer.any_down());
+        let seek = self.rew_mouse.update(self.fullscreen && self.rew_pos.is_some(), cursor_screen_pos(ctx).filter(|_| os_cursor().is_none_or(|c| c.over)), held, Instant::now());
+        let operable = show_bar || self.show_settings || seek || self.status.error.is_some();
         self.cursor_shown = show_cursor(self.fullscreen, operable);
         if !self.cursor_shown || self.captured {
             ctx.set_cursor_icon(egui::CursorIcon::None);
@@ -3812,6 +3901,7 @@ impl eframe::App for App {
             || self.edit.virus_clean != self.settings.virus_clean
             || self.edit.audio_hq != self.settings.audio_hq
             || self.edit.fullscreen_aspect != self.settings.fullscreen_aspect
+            || self.edit.dot_scale != self.settings.dot_scale
             || self.edit.real_size != self.settings.real_size
             || self.edit.shot_fit != self.settings.shot_fit
             || self.edit.rec_midi != self.settings.rec_midi
@@ -3842,6 +3932,7 @@ impl eframe::App for App {
             self.edit.virus_clean = self.settings.virus_clean;
             self.edit.audio_hq = self.settings.audio_hq;
             self.edit.fullscreen_aspect = self.settings.fullscreen_aspect.clone();
+            self.edit.dot_scale = self.settings.dot_scale;
             self.edit.real_size = self.settings.real_size;
             self.edit.shot_fit = self.settings.shot_fit;
             self.edit.rec_midi = self.settings.rec_midi.clone();
@@ -3976,6 +4067,8 @@ impl eframe::App for App {
             let _ = h.join();
         }
         self.save_settings();
+        // ふだんは一瞬で終わる。ドライブが詰まっていたら、あきらめて閉じる（元の設定は残る）
+        self.saver.finish(Duration::from_secs(5));
     }
 }
 
@@ -4014,6 +4107,40 @@ fn cursor_step(hide: bool, over: bool, showing: bool, now: u32) -> u32 {
     }
 }
 
+/// 巻き戻し中に、マウスが使われているかを見る。動かすか押すかしてから SHOW のあいだは使われているとみなす
+#[derive(Default)]
+struct MouseWatch {
+    /// 最後に動いたと見なした位置
+    at: Option<egui::Pos2>,
+    /// 最後に使われた時刻
+    used: Option<Instant>,
+}
+
+impl MouseWatch {
+    const SHOW: Duration = Duration::from_secs(2);
+    /// これより小さい動きは、机の揺れなどとして数えない
+    const STEP: f32 = 4.0;
+
+    /// `on` は全画面の巻き戻し中か。始まったときの位置から動くまでは、使われていないとみなす
+    fn update(&mut self, on: bool, pos: Option<egui::Pos2>, held: bool, now: Instant) -> bool {
+        if !on {
+            *self = Self::default();
+            return false;
+        }
+        if let Some(p) = pos {
+            let a = *self.at.get_or_insert(p);
+            if a.distance(p) >= Self::STEP {
+                self.at = Some(p);
+                self.used = Some(now);
+            }
+        }
+        if held {
+            self.used = Some(now);
+        }
+        self.used.is_some_and(|t| now.saturating_duration_since(t) < Self::SHOW)
+    }
+}
+
 /// マウスカーソルを見せるか。全画面のときは、マウスで操作するものが出ているあいだだけ見せる
 fn show_cursor(fullscreen: bool, operable: bool) -> bool {
     !fullscreen || operable
@@ -4021,12 +4148,32 @@ fn show_cursor(fullscreen: bool, operable: bool) -> bool {
 
 #[cfg(test)]
 mod chip_tests {
-    use super::{cursor_step, share_width, shorten_name, show_cursor};
+    use super::{cursor_step, share_width, shorten_name, show_cursor, MouseWatch};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn cursor_hides_only_in_fullscreen() {
         assert!(show_cursor(false, false) && show_cursor(false, true) && show_cursor(true, true));
         assert!(!show_cursor(true, false));
+    }
+
+    #[test]
+    fn cursor_appears_in_rewind_only_when_the_mouse_is_used() {
+        let t = Instant::now();
+        let ms = |n| t + Duration::from_millis(n);
+        let at = |x: f32| Some(eframe::egui::pos2(x, 500.0));
+        let mut w = MouseWatch::default();
+        assert!(!w.update(true, at(100.0), false, t)); // ボタンで巻き戻しただけ
+        assert!(!w.update(true, at(103.0), false, ms(10))); // わずかな揺れ
+        assert!(!w.update(true, at(100.0), false, ms(20)));
+        assert!(w.update(true, at(104.0), false, ms(30))); // 動かした
+        assert!(w.update(true, at(104.0), false, ms(2029)));
+        assert!(!w.update(true, at(104.0), false, ms(2030))); // 止めて 2 秒
+        assert!(w.update(true, at(104.0), true, ms(3000))); // 押しているあいだは出したまま
+        assert!(w.update(true, at(104.0), true, ms(9000)));
+        assert!(!w.update(false, at(104.0), false, ms(9001))); // 再開したらすぐ消す
+        assert!(!w.update(true, at(300.0), false, ms(9002))); // ゲーム中に動かした分は数えない
+        assert!(!w.update(true, None, false, ms(9003))); // 位置が分からない
     }
 
     #[test]
