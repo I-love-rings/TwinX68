@@ -205,10 +205,42 @@ pub fn capture_path(dir: &Path, ext: &str) -> PathBuf {
     path
 }
 
+/// 録画の絵の隅に重ねる小さな絵（FPS の文字）
+#[derive(Clone, Debug, PartialEq)]
+pub struct Stamp {
+    /// 置く隅。1 左上、2 右上、3 左下、4 右下
+    pub corner: u32,
+    pub w: usize,
+    pub h: usize,
+    /// 赤・緑・青・濃さ。色は濃さを掛けたもの
+    pub rgba: Vec<u8>,
+}
+
+/// 隅からのすき間
+const STAMP_MARGIN: usize = 8;
+
+/// 引き伸ばしたあとの絵（赤・緑・青の順）に、隅の絵を重ねる。はみ出す分は描かない
+fn draw_stamp(rgb: &mut [u8], w: usize, h: usize, s: &Stamp) {
+    if s.rgba.len() < s.w * s.h * 4 || rgb.len() < w * h * 3 {
+        return;
+    }
+    let x0 = if s.corner % 2 == 1 { STAMP_MARGIN } else { w.saturating_sub(s.w + STAMP_MARGIN) };
+    let y0 = if s.corner <= 2 { STAMP_MARGIN } else { h.saturating_sub(s.h + STAMP_MARGIN) };
+    for y in 0..s.h.min(h.saturating_sub(y0)) {
+        for x in 0..s.w.min(w.saturating_sub(x0)) {
+            let p = &s.rgba[(y * s.w + x) * 4..][..4];
+            let d = &mut rgb[((y0 + y) * w + x0 + x) * 3..][..3];
+            for c in 0..3 {
+                d[c] = (p[c] as u32 + (d[c] as u32 * (255 - p[3] as u32) + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+}
+
 // ---- 録画 ----
 
 enum Msg {
-    Video { t_ns: u64, w: usize, h: usize, place: Place, pix: Vec<u32> },
+    Video { t_ns: u64, w: usize, h: usize, place: Place, pix: Vec<u32>, stamp: Option<Arc<Stamp>> },
     Audio(Vec<i16>),
     /// 取り込んだ音（48kHz。変換せずにそのまま書く）
     Audio48(Vec<i16>),
@@ -281,7 +313,7 @@ impl Recorder {
     }
 
     /// 画面を 1 枚渡す。`t_ns` は録画を始めてからの、本体の中の時間。
-    pub fn video(&self, t_ns: u64, w: usize, h: usize, place: Place, pix: &[u32]) {
+    pub fn video(&self, t_ns: u64, w: usize, h: usize, place: Place, pix: &[u32], stamp: Option<Arc<Stamp>>) {
         if w == 0 || h == 0 || pix.len() < w * h {
             return;
         }
@@ -290,7 +322,7 @@ impl Recorder {
             return;
         }
         self.shared.queued.fetch_add(1, Ordering::Relaxed);
-        let _ = self.tx.send(Msg::Video { t_ns, w, h, place, pix: pix[..w * h].to_vec() });
+        let _ = self.tx.send(Msg::Video { t_ns, w, h, place, pix: pix[..w * h].to_vec(), stamp });
     }
 
     /// エンコードが追いつくまで待つ（実機より速く回す確認用ツールで、画面を捨てないために使う）
@@ -635,7 +667,7 @@ fn encode_thread(path: &Path, hq: bool, rx: Receiver<Msg>, ready: Sender<Result<
             Err(_) => break,
         };
         match msg {
-            Msg::Video { t_ns, w: sw, h: sh, place, pix } => {
+            Msg::Video { t_ns, w: sw, h: sh, place, pix, stamp } => {
                 shared.queued.fetch_sub(1, Ordering::Relaxed);
                 // 最初の 1 枚は 0 から始める
                 let t = if held.is_none() && frames == 0 { 0 } else { (t_ns / 100) as i64 };
@@ -653,6 +685,9 @@ fn encode_thread(path: &Path, hq: bool, rx: Receiver<Msg>, ready: Sender<Result<
                     }
                 }
                 scaler.scale_at(sw, sh, &pix, place, &mut rgb);
+                if let Some(s) = &stamp {
+                    draw_stamp(&mut rgb, OUT_W, OUT_H, s);
+                }
                 let mut nv12 = held.take().map(|h| h.1).unwrap_or_default();
                 rgb_to_nv12(&rgb, OUT_W, OUT_H, &mut nv12);
                 let at = held.as_ref().map(|h| h.0).unwrap_or(t).max(last_t);
@@ -834,6 +869,27 @@ unsafe fn probe_inner(path: &Path, grab: Option<u64>) -> WinResult<(Probe, Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stamp_corners() {
+        // 2×1 の絵：塗りつぶしの赤と、半分の濃さの白
+        let s = |corner| Stamp { corner, w: 2, h: 1, rgba: vec![255, 0, 0, 255, 128, 128, 128, 128] };
+        let (w, h) = (40, 30);
+        for (corner, x, y) in [(1, 8, 8), (2, 30, 8), (3, 8, 21), (4, 30, 21)] {
+            let mut rgb = vec![100u8; w * h * 3];
+            draw_stamp(&mut rgb, w, h, &s(corner));
+            let at = |x: usize, y: usize| &rgb[(y * w + x) * 3..][..3];
+            assert_eq!(at(x, y), [255, 0, 0], "{corner}");
+            assert_eq!(at(x + 1, y), [178; 3], "{corner}");
+            assert_eq!(rgb.iter().filter(|&&v| v != 100).count(), 6, "{corner}");
+        }
+        // 絵より大きい、中身が足りない、大きさ 0 でも落ちない
+        let mut rgb = vec![0u8; 10 * 4 * 3];
+        draw_stamp(&mut rgb, 10, 4, &Stamp { corner: 4, w: 50, h: 50, rgba: vec![255; 50 * 50 * 4] });
+        assert!(rgb.iter().all(|&v| v == 255));
+        draw_stamp(&mut rgb, 10, 4, &Stamp { corner: 1, w: 9, h: 9, rgba: vec![] });
+        draw_stamp(&mut [], 0, 0, &s(1));
+    }
 
     #[test]
     fn scale_integer_is_exact() {

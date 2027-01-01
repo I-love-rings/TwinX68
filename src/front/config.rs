@@ -39,6 +39,32 @@ pub fn min_ram(model: &str) -> usize {
 /// ウィンドウでの画面の出し方（設定の値、表示名）
 pub const DOT_SCALES: [(u32, &str); 3] = [(0, "4:3（標準）"), (1, "ドットバイドット（768×512）"), (2, "ドットバイドット 2 倍（1536×1024）")];
 
+/// 画面の隅に FPS を出す場所（設定の値、表示名）
+pub const FPS_POS: [(u32, &str); 5] = [(0, "表示しない"), (1, "左上"), (2, "右上"), (3, "左下"), (4, "右下")];
+
+/// FPS の文字の色の選択肢。ほかの色は、設定の色のボタンで自由に選べる
+pub const FPS_COLORS: [(&str, &str); 8] = [
+    ("#FFFFFF", "白"),
+    ("#FFE600", "黄"),
+    ("#00FF66", "緑"),
+    ("#00E5FF", "水色"),
+    ("#4DA3FF", "青"),
+    ("#FF8CC8", "ピンク"),
+    ("#FF9A1F", "オレンジ"),
+    ("#FF4040", "赤"),
+];
+
+/// 「#RRGGBB」を色にする
+pub fn parse_color(s: &str) -> Option<[u8; 3]> {
+    let h = s.strip_prefix('#').filter(|h| h.len() == 6 && h.bytes().all(|b| b.is_ascii_hexdigit()))?;
+    let v = u32::from_str_radix(h, 16).ok()?;
+    Some([(v >> 16) as u8, (v >> 8) as u8, v as u8])
+}
+
+pub fn color_text(c: [u8; 3]) -> String {
+    format!("#{:02X}{:02X}{:02X}", c[0], c[1], c[2])
+}
+
 /// ドットバイドットのときに絵を置く場所（モニタの画素。左、上、幅、高さ）。`area` は使える場所（左、上、右、下）。
 /// 横 384・縦 256 以下の画面は 2 倍にして、768×512 の画面と同じくらいの大きさにする。
 /// 選んだ倍率で入らなければ小さい倍率にし、等倍でも入らなければ None（4:3 に縮めて出す）。
@@ -136,6 +162,9 @@ pub struct Settings {
     pub fullscreen_aspect: String,
     /// ウィンドウでの画面の出し方。0 は 4:3、1 はドットバイドット、2 はその 2 倍
     pub dot_scale: u32,
+    /// 画面の隅に FPS を出す場所（FPS_POS の番号。0 は出さない）と、文字の色（#RRGGBB）
+    pub fps_pos: u32,
+    pub fps_color: String,
     /// 絵の幅と高さを、実機のモニタに映る大きさに合わせる。切ると、いつも画面いっぱいに広げる
     pub real_size: bool,
     /// スクリーンショットを画面の比率（4:3 の 1024×768）に合わせる。切ると、本体の画素のまま。
@@ -194,7 +223,7 @@ pub fn protect_index(list: &[String], path: &Path) -> Option<usize> {
 }
 
 /// 早送りの速さの選択肢（倍、表示名）。0 は上限なし。
-pub const FAST_RATES: [(f32, &str); 4] = [(2.0, "2 倍"), (4.0, "4 倍"), (8.0, "8 倍"), (0.0, "上限なし")];
+pub const FAST_RATES: [(f32, &str); 4] = [(2.0, "2 倍"), (4.0, "4 倍"), (8.0, "8 倍"), (0.0, "無制限")];
 
 impl Default for Settings {
     fn default() -> Self {
@@ -238,6 +267,8 @@ impl Default for Settings {
             audio_hq: false,
             fullscreen_aspect: "4:3".into(),
             dot_scale: 0,
+            fps_pos: 0,
+            fps_color: "#FFFFFF".into(),
             real_size: true,
             shot_fit: true,
             rec_midi: "auto".into(),
@@ -319,6 +350,10 @@ impl Settings {
         if !ASPECTS.iter().any(|a| a.0 == self.fullscreen_aspect) {
             self.fullscreen_aspect = "4:3".into();
         }
+        if !FPS_POS.iter().any(|p| p.0 == self.fps_pos) {
+            self.fps_pos = 0;
+        }
+        self.fps_color = color_text(parse_color(&self.fps_color).unwrap_or([255; 3]));
         if !DOT_SCALES.iter().any(|d| d.0 == self.dot_scale) {
             self.dot_scale = 0;
         }
@@ -652,6 +687,22 @@ mod dot_tests {
         let mut s = Settings { dot_scale: 9, ..Default::default() };
         s.normalize();
         assert_eq!(s.dot_scale, 0);
+    }
+
+    #[test]
+    fn fps_settings() {
+        assert_eq!(parse_color("#FF8000"), Some([255, 128, 0]));
+        assert_eq!(parse_color("#ff80ab").map(color_text), Some("#FF80AB".into()));
+        for bad in ["", "#", "FF8000", "#FF80", "#FF80000", "#GG0000", "#+10000", "#あい", "白"] {
+            assert_eq!(parse_color(bad), None, "{bad}");
+        }
+        assert!(FPS_COLORS.iter().all(|c| parse_color(c.0).map(color_text).as_deref() == Some(c.0)));
+        let mut s = Settings { fps_pos: 5, fps_color: "赤".into(), ..Default::default() };
+        s.normalize();
+        assert_eq!((s.fps_pos, s.fps_color.as_str()), (0, "#FFFFFF"));
+        let mut s = Settings { fps_pos: 4, fps_color: "#00ff66".into(), ..Default::default() };
+        s.normalize();
+        assert_eq!((s.fps_pos, s.fps_color.as_str()), (4, "#00FF66"));
     }
 }
 

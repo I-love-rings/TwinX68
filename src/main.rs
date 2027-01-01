@@ -181,7 +181,7 @@ fn save_rgba(path: &Path, w: u32, h: u32, rgba: &[u8]) {
 }
 
 fn make_icon() -> egui::IconData {
-    // 128×128 の RGBA。アイコン（build\icon と同じ絵）
+    // 128×128 の RGBA。ユーザーが Gemini で作った本体の画像から、背景とロゴを消したもの（build\icon と同じ絵）
     egui::IconData { rgba: include_bytes!("icon128.rgba").to_vec(), width: 128, height: 128 }
 }
 
@@ -212,21 +212,12 @@ fn set_window_icons() {
 
 fn setup_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    let dir = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("C:\\Windows")).join("Fonts");
-    // （ファイル名、コレクションの中で使いたい番号）
-    let candidates = [("YuGothM.ttc", 1u32), ("meiryo.ttc", 2), ("BIZ-UDGothicR.ttc", 0), ("msgothic.ttc", 0)];
-    for (name, want) in candidates {
-        let Ok(bytes) = std::fs::read(dir.join(name)) else {
-            continue;
-        };
-        // TTC なら、入っているフォントの数を見て番号を決める
-        let count = if bytes.len() >= 12 && &bytes[0..4] == b"ttcf" { u32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) } else { 1 };
+    if let Some((bytes, index)) = front::fps::jp_font() {
         let mut data = egui::FontData::from_owned(bytes);
-        data.index = if want < count { want } else { 0 };
+        data.index = index;
         fonts.font_data.insert("jp".to_owned(), Arc::new(data));
         fonts.families.entry(egui::FontFamily::Proportional).or_default().insert(0, "jp".to_owned());
         fonts.families.entry(egui::FontFamily::Monospace).or_default().push("jp".to_owned());
-        break;
     }
     ctx.set_fonts(fonts);
 }
@@ -373,6 +364,10 @@ struct App {
     tex: Option<TextureHandle>,
     tex_serial: u64,
     tex_smooth: bool,
+    /// 画面の隅に出す FPS と、最後に新しい画面が届いた時刻、エミュレータへ最後に伝えた場所と色
+    fps: f32,
+    fps_at: Option<Instant>,
+    sent_fps: (u32, String),
     toasts: Vec<(String, Instant)>,
     saver: SettingsSaver,
     /// 設定ファイルに書けなかったことを知らせ済み
@@ -739,6 +734,9 @@ impl App {
             tex: None,
             tex_serial: 0,
             tex_smooth: true,
+            fps: 0.0,
+            fps_at: None,
+            sent_fps: (0, String::new()),
             toasts: Vec::new(),
             saver,
             save_failed: false,
@@ -921,6 +919,8 @@ impl App {
         s.audio_hq = self.settings.audio_hq;
         s.fullscreen_aspect = self.settings.fullscreen_aspect.clone();
         s.dot_scale = self.settings.dot_scale;
+        s.fps_pos = self.settings.fps_pos;
+        s.fps_color = self.settings.fps_color.clone();
         s.real_size = self.settings.real_size;
         s.shot_fit = self.settings.shot_fit;
         s.rec_midi = self.settings.rec_midi.clone();
@@ -1160,26 +1160,33 @@ impl App {
             ui.scope(|ui| {
                 let kind = joy::kind_of(&self.settings.joy[port].kind);
                 let acts = joy::actions(kind);
-                ui.label(RichText::new(format!("{}。パッドのボタンを押すと、その行が光ります", kind.note)).color(TEXT_DIM).size(12.5));
-                egui::Grid::new(("g_joy_btn", port)).num_columns(4).spacing([10.0, 8.0]).show(ui, |ui| {
-                    // 左の列に前半、右の列に後半を置く
-                    let half = joy::PAD_BUTTONS.len().div_ceil(2);
-                    for n in 0..half * 2 {
-                        let i = n / 2 + (n % 2) * half;
-                        let Some((_key, name)) = joy::PAD_BUTTONS.get(i) else { continue };
+                ui.label(RichText::new(format!("{}。パッドのボタンを押すと、その行が光ります。巻き戻し・早送り・ステートは、一覧の下のほうにあります", kind.note)).color(TEXT_DIM).size(12.5));
+                egui::Grid::new(("g_joy_btn", port)).num_columns(3).spacing([14.0, 6.0]).min_col_width(110.0).show(ui, |ui| {
+                    for (i, (_key, name)) in joy::PAD_BUTTONS.iter().enumerate() {
                         let on = self.pad_pressed[port] & (1 << i) != 0;
                         let text = RichText::new(*name);
                         ui.label(if on { text.color(accent).strong() } else { text });
-                        let cur = self.settings.joy[port].buttons[i].clone();
+                        let act = &mut self.settings.joy[port].buttons[i];
+                        let (mut cur, mut rapid, _) = joy::split_rapid(kind, act);
                         let cur_name = acts.iter().find(|(k, _)| *k == cur).map(|(_, n)| n.as_str()).unwrap_or("なし");
-                        egui::ComboBox::from_id_salt(("joy_btn", port, i)).width(if n % 2 == 0 { 130.0 } else { 162.0 }).truncate().height(420.0).selected_text(cur_name).show_ui(ui, |ui| {
-                            for (k, n) in acts.iter() {
-                                ui.selectable_value(&mut self.settings.joy[port].buttons[i], k.clone(), n.as_str());
+                        egui::ComboBox::from_id_salt(("joy_btn", port, i)).width(270.0).truncate().height(520.0).selected_text(cur_name).show_ui(ui, |ui| {
+                            // 連射は、右のスイッチで選ぶ。項目が多いので、行を詰める
+                            ui.spacing_mut().item_spacing.y = 1.0;
+                            ui.spacing_mut().button_padding.y = 2.0;
+                            ui.spacing_mut().interact_size.y = 20.0;
+                            for (k, n) in acts.iter().filter(|(k, _)| !joy::split_rapid(kind, k).1) {
+                                ui.selectable_value(&mut cur, k.clone(), n.as_str());
                             }
                         });
-                        if n % 2 == 1 {
-                            ui.end_row();
+                        let can = joy::split_rapid(kind, &cur).2;
+                        rapid &= can;
+                        if can {
+                            toggle(ui, &mut rapid, "連射");
+                        } else {
+                            ui.label("");
                         }
+                        *act = joy::join_rapid(kind, &cur, rapid);
+                        ui.end_row();
                     }
                 });
                 if ui.small_button("初めの割り当てに戻す").clicked() {
@@ -1469,7 +1476,7 @@ impl App {
                     }
                     if self.status.paused && self.status.error.is_none() {
                         ui.label(RichText::new("一時停止中").color(ACCENT).size(12.5));
-                    } else if self.fast && self.status.error.is_none() && !self.status.power_off {
+                    } else if self.sent_rate != 1.0 && self.status.error.is_none() && !self.status.power_off {
                         ui.label(RichText::new(format!("早送り {:.0}%", self.status.speed * 100.0)).color(ACCENT).size(12.5));
                     } else if self.captured {
                         ui.label(RichText::new("F12 でマウスを放す").color(TEXT_DIM).size(12.5));
@@ -1866,6 +1873,15 @@ impl App {
                     self.settings.fullscreen_aspect = key.to_string();
                 }
             }
+            ui.separator();
+            ui.menu_button("FPS 表示", |ui| {
+                for (n, name) in config::FPS_POS {
+                    if ui.radio(self.settings.fps_pos == n, name).clicked() {
+                        self.settings.fps_pos = n;
+                        ui.close_menu();
+                    }
+                }
+            });
         });
     }
 
@@ -2598,6 +2614,10 @@ impl App {
                         Some(t) => t.set(img, opts),
                         None => self.tex = Some(ctx.load_texture("screen", img, opts)),
                     }
+                    if f.serial != self.tex_serial {
+                        self.fps = f.fps;
+                        self.fps_at = Some(Instant::now());
+                    }
                     self.tex_serial = f.serial;
                     self.tex_smooth = smooth;
                 }
@@ -2639,6 +2659,9 @@ impl App {
                 p.text(rect.center() - egui::vec2(0.0, 14.0), Align2::CENTER_CENTER, "一時停止中", FontId::proportional(20.0), TEXT);
                 let hint = if self.paused { "Alt+F11 で再開します" } else { "ウィンドウを前に出すと再開します" };
                 p.text(rect.center() + egui::vec2(0.0, 16.0), Align2::CENTER_CENTER, hint, FontId::proportional(13.5), TEXT_DIM);
+            }
+            if self.settings.fps_pos != 0 && self.rew_pos.is_none() && !self.status.power_off {
+                self.draw_fps(ui.painter(), avail);
             }
             if self.status.power_off {
                 let p = ui.painter();
@@ -2683,6 +2706,29 @@ impl App {
                 ctx.request_repaint();
             }
         });
+    }
+
+    /// 画面の隅に FPS を出す。どんな絵の上でも読めるように、黒いふちを付ける
+    fn draw_fps(&self, p: &egui::Painter, area: Rect) {
+        // 一時停止などで新しい画面が来なくなったら 0
+        let live = self.fps_at.is_some_and(|t| t.elapsed() < front::fps::STALE);
+        let text = front::fps::text(if live { self.fps } else { 0.0 });
+        let color = config::parse_color(&self.settings.fps_color).unwrap_or([255; 3]);
+        let [r, g, b] = color;
+        let font = FontId::proportional(front::fps::size(area.height()));
+        let m = 8.0;
+        let (pos, align) = match self.settings.fps_pos {
+            1 => (area.left_top() + egui::vec2(m, m), Align2::LEFT_TOP),
+            2 => (area.right_top() + egui::vec2(-m, m), Align2::RIGHT_TOP),
+            3 => (area.left_bottom() + egui::vec2(m, -m), Align2::LEFT_BOTTOM),
+            _ => (area.right_bottom() - egui::vec2(m, m), Align2::RIGHT_BOTTOM),
+        };
+        let [er, eg, eb] = front::fps::edge(color);
+        let edge = Color32::from_rgb(er, eg, eb);
+        for (dx, dy) in [(-1.0, -1.0), (0.0, -1.0), (1.0, -1.0), (-1.0, 0.0), (1.0, 0.0), (-1.0, 1.0), (0.0, 1.0), (1.0, 1.0)] {
+            p.text(pos + egui::vec2(dx, dy), align, &text, font.clone(), edge);
+        }
+        p.text(pos, align, &text, font, Color32::from_rgb(r, g, b));
     }
 
     fn error_view(&mut self, ui: &mut egui::Ui, avail: Rect, err: &str) {
@@ -3454,6 +3500,30 @@ impl App {
                 }
             });
             ui.end_row();
+            ui.label("FPS 表示");
+            let current = config::FPS_POS.iter().find(|d| d.0 == self.settings.fps_pos).map(|d| d.1).unwrap_or("表示しない");
+            egui::ComboBox::from_id_salt("c_fps").selected_text(current).show_ui(ui, |ui| {
+                for (n, name) in config::FPS_POS {
+                    ui.selectable_value(&mut self.settings.fps_pos, n, name);
+                }
+            }).response.on_hover_text("X68000 が 1 秒に何枚の画面を作っているかを、画面の隅に出します。\n遅れずに動いていれば、多くのゲームで 55〜61 くらいです。\n録画した動画にも入ります。スクリーンショットには入りません。");
+            ui.end_row();
+            if self.settings.fps_pos != 0 {
+                ui.label("FPS の文字の色");
+                ui.horizontal(|ui| {
+                    let current = config::FPS_COLORS.iter().find(|c| c.0 == self.settings.fps_color).map(|c| c.1).unwrap_or("自由に選んだ色");
+                    egui::ComboBox::from_id_salt("c_fps_color").selected_text(current).show_ui(ui, |ui| {
+                        for (key, name) in config::FPS_COLORS {
+                            ui.selectable_value(&mut self.settings.fps_color, key.to_string(), name);
+                        }
+                    });
+                    let mut c = config::parse_color(&self.settings.fps_color).unwrap_or([255; 3]);
+                    if ui.color_edit_button_srgb(&mut c).on_hover_text("押すと、好きな色を選べます").changed() {
+                        self.settings.fps_color = config::color_text(c);
+                    }
+                });
+                ui.end_row();
+            }
         });
 
         section(ui, "操作");
@@ -3819,14 +3889,23 @@ impl eframe::App for App {
             self.sent_pause = pause;
             self.send(Cmd::Pause(pause));
         }
-        let rate = if self.fast { self.settings.fast_rate } else { 1.0 };
+
+        self.poll_gamepads();
+        self.rewind_control(ctx, (focused || self.kbd_focused) && !modal && !self.settings_focused);
+
+        // 録画に入れる FPS の場所と色
+        if (self.settings.fps_pos, &self.settings.fps_color) != (self.sent_fps.0, &self.sent_fps.1) {
+            self.sent_fps = (self.settings.fps_pos, self.settings.fps_color.clone());
+            self.send(Cmd::Fps(self.settings.fps_pos, self.settings.fps_color.clone()));
+        }
+
+        // 速さ。パッドの早送りのボタンは、押しているあいだだけ効く（Alt+F12 の早送りより優先する）
+        let held = joy::held_fast(self.pad_emu).filter(|_| !modal);
+        let rate = held.unwrap_or(if self.fast { self.settings.fast_rate } else { 1.0 });
         if rate != self.sent_rate {
             self.sent_rate = rate;
             self.send(Cmd::Rate(rate));
         }
-
-        self.poll_gamepads();
-        self.rewind_control(ctx, (focused || self.kbd_focused) && !modal && !self.settings_focused);
 
         // キー入力をエミュレータへ渡すかどうか
         // （動作確認の操作を再生しているあいだは、実キーボードの入力を渡さない）
@@ -3902,6 +3981,8 @@ impl eframe::App for App {
             || self.edit.audio_hq != self.settings.audio_hq
             || self.edit.fullscreen_aspect != self.settings.fullscreen_aspect
             || self.edit.dot_scale != self.settings.dot_scale
+            || self.edit.fps_pos != self.settings.fps_pos
+            || self.edit.fps_color != self.settings.fps_color
             || self.edit.real_size != self.settings.real_size
             || self.edit.shot_fit != self.settings.shot_fit
             || self.edit.rec_midi != self.settings.rec_midi
@@ -3933,6 +4014,8 @@ impl eframe::App for App {
             self.edit.audio_hq = self.settings.audio_hq;
             self.edit.fullscreen_aspect = self.settings.fullscreen_aspect.clone();
             self.edit.dot_scale = self.settings.dot_scale;
+            self.edit.fps_pos = self.settings.fps_pos;
+            self.edit.fps_color = self.settings.fps_color.clone();
             self.edit.real_size = self.settings.real_size;
             self.edit.shot_fit = self.settings.shot_fit;
             self.edit.rec_midi = self.settings.rec_midi.clone();

@@ -52,6 +52,8 @@ pub enum Cmd {
     SpriteLimit(bool),
     /// 絵の大きさを実機のモニタに合わせるか（録画に使う）
     RealSize(bool),
+    /// FPS を出す隅（0 は出さない）と文字の色（録画に使う）
+    Fps(u32, String),
     AdpcmDouble(bool),
     /// フロッピーを実機と同じ速さで読み書きするか
     FdRealSpeed(bool),
@@ -168,6 +170,8 @@ pub struct FrameBuf {
     pub place: x68k::video::Place,
     pub pix: Vec<u32>,
     pub serial: u64,
+    /// 本体が 1 秒に作っている画面の枚数（間引いて届けなかったものも数える）
+    pub fps: f32,
 }
 
 pub struct Shared {
@@ -1233,7 +1237,7 @@ impl Emu {
                 Ok(f) => f,
                 Err(p) => p.into_inner(),
             };
-            r.video(self.rec_ns, f.w, f.h, if self.settings.real_size { f.place } else { x68k::video::FULL }, &f.pix);
+            r.video(self.rec_ns, f.w, f.h, if self.settings.real_size { f.place } else { x68k::video::FULL }, &f.pix, None);
             failed = r.failure();
         }
         if let Some(err) = failed {
@@ -1443,6 +1447,10 @@ impl Emu {
                 self.settings.virus_clean = clean;
             }
             Cmd::RealSize(on) => self.settings.real_size = on,
+            Cmd::Fps(pos, color) => {
+                self.settings.fps_pos = pos;
+                self.settings.fps_color = color;
+            }
             Cmd::SpriteLimit(on) => {
                 self.settings.sprite_limit = on;
                 if let Some(m) = self.machine.as_mut() {
@@ -1665,6 +1673,9 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, ctx: eframe::egui::Context, s
     let mut was_running = false;
     let mut rate_was = e.rate;
     let mut last_frame = Instant::now();
+    let mut made = 0u64;
+    let mut meter = super::fps::FpsMeter::default();
+    let mut label = super::fps::Label::default();
 
     'main: loop {
         let running = !e.paused && e.rew_view.is_none() && e.machine.as_ref().map(|m| !m.bus.power_off).unwrap_or(false);
@@ -1826,14 +1837,19 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, ctx: eframe::egui::Context, s
         e.midi_rs.tick();
 
         if frame_done {
+            made += 1;
+            let at = Instant::now();
+            meter.frame(at, made);
+            let fps = meter.value(at);
             // 連射は、本体のフレームに合わせて押す・離すを切り替える
             e.joy.frame();
             e.joy.apply(&mut m.bus);
             if let Some(r) = &e.recorder {
+                let color = super::config::parse_color(&e.settings.fps_color).unwrap_or([255; 3]);
                 // 画面ができあがった時刻（スライスの終わりより少し前）
                 let back = now.saturating_sub(m.bus.frame_at);
                 let at = if back <= SLICE_NS * 2 { e.rec_ns.saturating_sub(back) } else { e.rec_ns };
-                r.video(at, m.bus.frame_w, m.bus.frame_h, if e.settings.real_size { m.bus.frame_place } else { x68k::video::FULL }, &m.bus.frame);
+                r.video(at, m.bus.frame_w, m.bus.frame_h, if e.settings.real_size { m.bus.frame_place } else { x68k::video::FULL }, &m.bus.frame, label.stamp(e.settings.fps_pos, color, fps));
             }
             // 上限なしで回しているときは、画面に出すのを間引く
             let show = e.rate > 0.0 || last_frame.elapsed() >= Duration::from_millis(12);
@@ -1849,6 +1865,7 @@ pub fn run(rx: Receiver<Cmd>, shared: Arc<Shared>, ctx: eframe::egui::Context, s
                 f.pix.clear();
                 f.pix.extend_from_slice(&m.bus.frame);
                 f.serial += 1;
+                f.fps = fps;
             }
             // 互換モードのキーを押しているあいだ（起動の直後）は、戻しても続きがうまくつながらないので記録しない
             if e.rew_on && e.boot_hold.is_none() {

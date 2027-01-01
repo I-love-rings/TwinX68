@@ -188,13 +188,45 @@ pub fn actions(kind: &Kind) -> Vec<(String, String)> {
     v
 }
 
+/// 割り当ての名前を、もとのボタンの名前、連射か、連射を選べるかに分ける（設定画面の「連射」のチェック用）
+pub fn split_rapid(kind: &Kind, act: &str) -> (String, bool, bool) {
+    match action(kind, act) {
+        Some((i, rapid)) => (kind.buttons[i].key.to_string(), rapid, kind.buttons[i].rapid),
+        None => (act.to_string(), false, false),
+    }
+}
+
+/// [`split_rapid`] の逆。連射を選べないボタンでは、連射を外す
+pub fn join_rapid(kind: &Kind, base: &str, rapid: bool) -> String {
+    if rapid && kind.buttons.iter().any(|bt| bt.key == base && bt.rapid) {
+        format!("{}_rapid", base)
+    } else {
+        base.to_string()
+    }
+}
+
 /// どの種類のコントローラでも割り当てられる、エミュレータの操作。並びは [`emu_buttons`] のビット
-pub const EMU_ACTIONS: [(&str, &str); 4] =
-    [("emu_rewind", "巻き戻し"), ("emu_forward", "早送り（シークバー）"), ("emu_save", "ステートを保存"), ("emu_load", "ステートを読み込む")];
+pub const EMU_ACTIONS: [(&str, &str); 8] = [
+    ("emu_rewind", "巻き戻し"),
+    ("emu_forward", "早送り（シークバー）"),
+    ("emu_save", "ステートを保存"),
+    ("emu_load", "ステートを読み込む"),
+    ("emu_fast2", "早送り 2 倍（押しているあいだ）"),
+    ("emu_fast4", "早送り 4 倍（押しているあいだ）"),
+    ("emu_fast8", "早送り 8 倍（押しているあいだ）"),
+    ("emu_fast", "早送り 無制限（押しているあいだ）"),
+];
 pub const EMU_REWIND: u8 = 1;
 pub const EMU_FORWARD: u8 = 2;
 pub const EMU_SAVE: u8 = 4;
 pub const EMU_LOAD: u8 = 8;
+/// 押しているあいだだけ早送りするボタンと、その速さ（倍。0 は上限なし）。速い順
+pub const EMU_FAST: [(u8, f32); 4] = [(0x80, 0.0), (0x40, 8.0), (0x20, 4.0), (0x10, 2.0)];
+
+/// エミュレータの操作のうち、押しているあいだの早送りの速さ。いくつか押していれば、いちばん速いもの
+pub fn held_fast(bits: u8) -> Option<f32> {
+    EMU_FAST.iter().find(|f| bits & f.0 != 0).map(|f| f.1)
+}
 
 /// 巻き戻し中に押すと再開するボタン（下・右・左・上）。PAD_BUTTONS の並びのビット
 pub const FACE_BUTTONS: u16 = 0x0F;
@@ -636,6 +668,34 @@ mod tests {
         assert_eq!(kind_of("xyz").key, "atari");
     }
 
+    /// 「連射」のチェックの付け外しと、サイバースティックの A〜E2 の連射
+    #[test]
+    fn rapid_checkbox() {
+        for key in ["cyber_a", "cyber_d"] {
+            let k = kind_of(key);
+            for (i, n) in ["a", "b", "c", "d", "e1", "e2"].iter().enumerate() {
+                let act = join_rapid(k, n, true);
+                assert_eq!(split_rapid(k, &act), (n.to_string(), true, true));
+                assert_eq!(split_rapid(k, n), (n.to_string(), false, true));
+                let mut p = port(key);
+                p.buttons[i] = act;
+                p.normalize();
+                let h = map_pad(&p, &raw(0, 1 << i));
+                assert_eq!((h.btn, h.rapid), (0, 1 << i), "{key} {n}");
+                // 2 コマごとに、押す・離すを切り替える
+                let mut j = JoyState::new(2, [k.kind, PadKind::None]);
+                j.set_pad(0, h);
+                let v: Vec<bool> = (0..8).map(|_| { let b = j.input(0).btn & (1 << i) != 0; j.frame(); b }).collect();
+                assert_eq!(v, [true, true, false, false, true, true, false, false], "{key} {n}");
+            }
+            // 連射を選べないもの、知らないもの、エミュレータの操作
+            for n in ["start", "th_up", "none", "emu_fast2", "xyz", ""] {
+                assert_eq!(join_rapid(k, n, true), n);
+                assert_eq!(split_rapid(k, n), (n.to_string(), false, false));
+            }
+        }
+    }
+
     #[test]
     fn emulator_actions() {
         let mut p = port("six");
@@ -656,6 +716,16 @@ mod tests {
         assert_eq!(resume_buttons(&p, 0x3FF), 0x07);
         // 本体のボタンにはならない
         assert_eq!(map_pad(&p, &raw(0, 1 << 6 | 1 << 4)), Held::default());
+        // 押しているあいだの早送り。いくつか押していれば、いちばん速いもの
+        for (i, a) in ["emu_fast2", "emu_fast4", "emu_fast8", "emu_fast"].iter().enumerate() {
+            p.buttons[i] = a.to_string();
+        }
+        p.normalize();
+        let f = |v: u16| held_fast(emu_buttons(&p, v));
+        assert_eq!([f(1), f(2), f(4), f(8)], [Some(2.0), Some(4.0), Some(8.0), Some(0.0)]);
+        assert_eq!([f(0), f(3), f(7), f(15), f(1 << 4 | 1 << 6)], [None, Some(4.0), Some(8.0), Some(0.0), None]);
+        assert_eq!(map_pad(&p, &raw(0, 15)), Held::default());
+        assert_eq!(resume_buttons(&p, 0x3FF), 0);
         // どの種類でも選べる
         for k in KINDS.iter() {
             assert!(EMU_ACTIONS.iter().all(|a| actions(k).iter().any(|x| x.0 == a.0)), "{}", k.key);

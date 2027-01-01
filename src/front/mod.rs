@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod config;
 pub mod emu;
+pub mod fps;
 pub mod input;
 pub mod joy;
 pub mod midi_in;

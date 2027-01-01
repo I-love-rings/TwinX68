@@ -1118,7 +1118,7 @@ fn main() {
         if let Some(r) = &recorder {
             r.audio(&m.bus.audio);
             r.wait();
-            r.video(m.bus.now - rec_t0, m.bus.frame_w, m.bus.frame_h, m.bus.frame_place, &m.bus.frame);
+            r.video(m.bus.now - rec_t0, m.bus.frame_w, m.bus.frame_h, m.bus.frame_place, &m.bus.frame, None);
             if let Some(e) = r.failure() {
                 println!("record: {}", e);
                 recorder = None;
