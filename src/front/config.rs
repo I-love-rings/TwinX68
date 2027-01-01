@@ -31,6 +31,11 @@ pub const ASPECTS: [(&str, &str, f32); 4] = [("4:3", "4:3（標準）", 4.0 / 3.
 
 /// ウィンドウの最初の大きさ（上の帯を除くと 960×720 で 4:3 になる）
 pub const WINDOW_SIZE: [f32; 2] = [960.0, 760.0];
+/// その機種で選べるいちばん小さいメモリ（MB）。X68030 は標準で 4MB 載っている
+pub fn min_ram(model: &str) -> usize {
+    if model == "x68030" { 4 } else { 1 }
+}
+
 /// ウィンドウでの画面の出し方（設定の値、表示名）
 pub const DOT_SCALES: [(u32, &str); 3] = [(0, "4:3（標準）"), (1, "ドットバイドット（768×512）"), (2, "ドットバイドット 2 倍（1536×1024）")];
 
@@ -323,7 +328,7 @@ impl Settings {
         if !FAST_RATES.iter().any(|r| r.0 == self.fast_rate) {
             self.fast_rate = 4.0;
         }
-        self.ram_mb = self.ram_mb.clamp(1, 12);
+        self.ram_mb = self.ram_mb.clamp(min_ram(&self.model), 12);
         if self.cpu_mhz > CPU_MHZ_MAX {
             self.cpu_mhz = 0;
         }
@@ -647,6 +652,32 @@ mod dot_tests {
         let mut s = Settings { dot_scale: 9, ..Default::default() };
         s.normalize();
         assert_eq!(s.dot_scale, 0);
+    }
+}
+
+#[cfg(test)]
+mod ram_tests {
+    use super::*;
+
+    #[test]
+    fn x68030_has_at_least_4mb() {
+        let ram = |model: &str, ram_mb: usize| {
+            let mut s = Settings { model: model.into(), ram_mb, ..Default::default() };
+            s.normalize();
+            s.ram_mb
+        };
+        for (n, want) in [(0, 4), (1, 4), (2, 4), (3, 4), (4, 4), (6, 6), (12, 12), (99, 12)] {
+            assert_eq!(ram("x68030", n), want, "{n}");
+        }
+        for m in ["x68000", "xvi", "compact", "知らない機種"] {
+            for (n, want) in [(0, 1), (1, 1), (2, 2), (4, 4), (99, 12)] {
+                assert_eq!(ram(m, n), want, "{m} {n}");
+            }
+        }
+        // アクセラレータを付けても同じ
+        let mut s = Settings { model: "x68030".into(), accel: "060turbo".into(), ram_mb: 2, ..Default::default() };
+        s.normalize();
+        assert_eq!(s.ram_mb, 4);
     }
 }
 

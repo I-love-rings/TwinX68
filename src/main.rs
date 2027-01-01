@@ -2862,9 +2862,9 @@ impl App {
             ui.label("機種");
             egui::ComboBox::from_id_salt("model").selected_text(model_name(&self.edit.model)).show_ui(ui, |ui| {
                 for (k, n) in MODELS {
-                    if ui.selectable_value(&mut self.edit.model, k.to_string(), n).changed() && k == "x68030" {
+                    if ui.selectable_value(&mut self.edit.model, k.to_string(), n).changed() {
                         // X68030 は 4MB から
-                        self.edit.ram_mb = self.edit.ram_mb.max(4);
+                        self.edit.ram_mb = self.edit.ram_mb.max(config::min_ram(k));
                     }
                 }
             });
@@ -3011,7 +3011,7 @@ impl App {
 
             ui.label("メモリ");
             egui::ComboBox::from_id_salt("ram").selected_text(format!("{} MB", self.edit.ram_mb)).show_ui(ui, |ui| {
-                for mb in [1usize, 2, 4, 6, 8, 10, 12] {
+                for mb in [1usize, 2, 4, 6, 8, 10, 12].into_iter().filter(|m| *m >= config::min_ram(&self.edit.model)) {
                     ui.selectable_value(&mut self.edit.ram_mb, mb, format!("{} MB", mb));
                 }
             });
